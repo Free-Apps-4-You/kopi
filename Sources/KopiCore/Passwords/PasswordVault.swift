@@ -45,7 +45,7 @@ public struct MacVaultAuthentication: VaultAuthenticating {
         context.localizedCancelTitle = "Keep Hidden"
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { throw PasswordVaultError.authenticationUnavailable }
         do {
-            guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Reveal this password in Kopi") else {
+            guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Use this password from Kopi") else {
                 throw PasswordVaultError.cancelled
             }
         } catch let error as LAError where error.code == .passcodeNotSet {
@@ -153,7 +153,8 @@ public struct FileVaultKeyStore: VaultKeyStoring {
     }
 }
 
-/// Password payloads never enter clipboard history, search indexes, logs or preferences.
+/// Password payloads never enter clipboard history, search indexes, logs or preferences. A
+/// copied one is marked as concealed and leaves the clipboard again by itself.
 /// The authenticated reveal method is the only path that decrypts a stored credential.
 ///
 /// A vault written by an earlier build keeps its key in the Keychain, and the current
@@ -221,12 +222,20 @@ public actor PasswordVault {
     /// key of its own. Never reads the Keychain and never prompts.
     public func startFresh() throws {
         try write([])
-        _ = try keys.loadOrCreate()
+        try replaceUnusableKey()
+    }
+
+    /// With no records left there is nothing a damaged key file could still open, so it is
+    /// replaced instead of blocking the vault for good.
+    private func replaceUnusableKey() throws {
+        do { _ = try keys.loadOrCreate() }
+        catch PasswordVaultError.corrupt { try keys.store(SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }) }
     }
 
     private func encryptionKey(forExistingRecords exists: Bool) throws -> Data {
         if exists { return try keys.loadExisting() }
-        return try keys.loadOrCreate()
+        try replaceUnusableKey()
+        return try keys.loadExisting()
     }
 
     private func requireNoKeyMigration() throws {

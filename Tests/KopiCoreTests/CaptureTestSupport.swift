@@ -55,6 +55,15 @@ final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    func clear() -> Int {
+        lock.withLock {
+            generation += 1
+            storedItems = []
+            return generation
+        }
+    }
+
     // MARK: Scripting
 
     var snapshotReadCount: Int { lock.withLock { reads } }

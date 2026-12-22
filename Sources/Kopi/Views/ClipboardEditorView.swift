@@ -9,13 +9,15 @@ import KopiCore
 /// label, and the label never touches the original content.
 struct ClipboardEditorView: View {
     @ObservedObject var model: PanelViewModel
+    /// Handed over, so it is still there while the closed editor is on its way out.
+    let editor: PanelViewModel.EditorState
     @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case text, url, label }
 
     var body: some View {
-        if let editor = model.editor {
+        Group {
             ZStack(alignment: .top) {
                 OverlayBackdrop { model.cancelEditor() }
 

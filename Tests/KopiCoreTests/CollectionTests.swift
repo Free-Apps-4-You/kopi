@@ -159,13 +159,15 @@ struct CollectionPasteTests {
         #expect(try await harness.workspace.store.ownCopyState() == nil)
         #expect(try await harness.workspace.store.count(scope: .collection) == 1)
 
-        // The loop had not seen the copy yet, so its own tick still accounts for it,
-        // and the identical content collapses onto the collected card.
+        // The loop had not seen the copy yet, so its own tick still accounts for it. The
+        // copy joins history beside the collected card, as it does when the tick is first.
         let captured = await harness.service.tick()
-        #expect(captured.insertionResult?.didCreateItem == false)
-        #expect(captured.summary?.id == collected.itemID)
+        #expect(captured.insertionResult?.didCreateItem == true)
+        #expect(captured.summary?.isCollection == false)
+        #expect(captured.summary?.id != collected.itemID)
+        #expect(try await harness.workspace.store.count(scope: .collection) == 1)
         let statistics = try await harness.workspace.store.statistics()
-        #expect(statistics.itemCount == 1)
+        #expect(statistics.itemCount == 2)
     }
 
     @Test("Collecting a card Kopi copied itself does not disturb own-copy suppression")

@@ -57,12 +57,18 @@ struct PasswordsTabView: View {
                                         }
                                         .buttonStyle(KopiActionButtonStyle())
                                         .disabled(model.isBusy || model.authenticationUnavailable)
+                                        Button(model.copiedID == record.id ? "Copied" : "Copy") { Task { await model.copy(record) } }
+                                            .buttonStyle(KopiActionButtonStyle())
+                                            .disabled(model.isBusy || model.authenticationUnavailable)
+                                            .kopiTooltip("Copy without showing. Cleared from the clipboard after 45 seconds")
                                         Spacer()
                                         CardActionsMenu(title: "Password actions") {
                                             Button(model.revealedID == record.id ? "Hide" : "Show", systemImage: "eye") {
                                                 if model.revealedID == record.id { model.lock() }
                                                 else { Task { await model.reveal(record) } }
                                             }.disabled(model.isBusy || model.authenticationUnavailable)
+                                            Button("Copy Password", systemImage: "doc.on.doc") { Task { await model.copy(record) } }
+                                                .disabled(model.isBusy || model.authenticationUnavailable)
                                             Divider()
                                             Button("Delete", systemImage: "trash", role: .destructive) { deleteCandidate.value = record }
                                                 .disabled(model.isBusy || model.authenticationUnavailable)
@@ -78,6 +84,8 @@ struct PasswordsTabView: View {
                                         .strokeBorder(KopiTheme.border(contrast: contrast), lineWidth: 1)
                                         .allowsHitTesting(false)
                                 }
+                                // The card turns over to show what is on its back.
+                                .modifier(TurnOnChange(value: model.revealedID == record.id, direction: { $1 ? 1 : -1 }, degrees: 85, travel: 0, isCentred: true))
                             }
                         }
                     }
@@ -133,12 +141,26 @@ private struct VaultMigrationBanner: View {
 
 struct PasswordComposerView: View {
     @ObservedObject var model: PasswordsViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if model.draft != nil {
+                PasswordComposerForm(model: model).transition(.kopiOverlay)
+            }
+        }
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.draft != nil)
+    }
+}
+
+private struct PasswordComposerForm: View {
+    @ObservedObject var model: PasswordsViewModel
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case title, username, password }
 
     var body: some View {
-        if model.draft != nil {
+        Group {
             ZStack {
                 OverlayBackdrop { model.cancel() }
                 OverlaySurface {

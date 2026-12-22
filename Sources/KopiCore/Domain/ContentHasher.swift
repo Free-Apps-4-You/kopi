@@ -25,27 +25,30 @@ public enum ContentHasher {
         return hex(hasher.finalize())
     }
 
-    /// Hex encoded SHA-256 over the sorted layout of a directory tree.
-    /// File contents are not read: the digest identifies the structure, which is
-    /// what a snapshot of a folder needs in order to be recognised again.
+    /// Hex encoded SHA-256 over the layout and the contents of a directory tree.
+    ///
+    /// Contents are part of the digest: two folders with the same file names and sizes
+    /// are not the same folder, and a snapshot must never stand in for another one.
     public static func sha256Hex(directoryAt url: URL) throws -> String {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let enumerator = FileManager.default.enumerator(
             at: url,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: Array(keys)
         ) else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
         var entries: [String] = []
-        let rootPath = url.standardizedFileURL.path
+        let rootDepth = url.standardizedFileURL.pathComponents.count
         for case let child as URL in enumerator {
-            guard let values = try? child.resourceValues(forKeys: Set(keys)) else { continue }
-            let relativePath = String(child.standardizedFileURL.path.dropFirst(rootPath.count))
-            if values.isDirectory == true {
+            let relativePath = child.standardizedFileURL.pathComponents.dropFirst(rootDepth).joined(separator: "/")
+            let values = try child.resourceValues(forKeys: keys)
+            if values.isSymbolicLink == true {
+                let target = try FileManager.default.destinationOfSymbolicLink(atPath: child.path)
+                entries.append("l:\(relativePath):\(target)")
+            } else if values.isDirectory == true {
                 entries.append("d:\(relativePath)")
             } else {
-                entries.append("f:\(relativePath):\(values.fileSize ?? 0)")
+                entries.append("f:\(relativePath):\(try sha256Hex(fileAt: child))")
             }
         }
         entries.sort()

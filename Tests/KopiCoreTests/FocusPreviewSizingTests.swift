@@ -14,6 +14,14 @@ struct FocusPreviewSizingTests {
         #expect(size.height < available.height / 3)
     }
 
+    @Test func codeIsMeasuredInTheFontItIsDrawnIn() {
+        let line = "const idea = { title: \"Make something useful\", worthKeeping: true };"
+        let prose = FocusPreviewSizing.text(line, available: available)
+        let code = FocusPreviewSizing.text(line, isCode: true, available: available)
+        #expect(code.width > prose.width)
+        #expect(FocusPreviewSizing.text(line + "\n" + line, isCode: true, available: available).height > code.height)
+    }
+
     @Test func longTextIsBoundedAndMultilineContentGetsMoreRoom() {
         let short = FocusPreviewSizing.text("One line", available: available)
         let multiline = FocusPreviewSizing.text(Array(repeating: "Line of content", count: 8).joined(separator: "\n"), available: available)

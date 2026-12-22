@@ -27,6 +27,11 @@ public final class NSPasteboardAccess: @unchecked Sendable, PasteboardAccessing 
 
     public var changeCount: Int { pasteboard.changeCount }
 
+    public var isConfidential: Bool {
+        let types = (pasteboard.types ?? []) + (pasteboard.pasteboardItems ?? []).flatMap(\.types)
+        return types.contains { ConfidentialPasteboardMarker.types.contains($0.rawValue) }
+    }
+
     /// Reads the supported flavours of every item.
     ///
     /// macOS 15.4 and later expose the user's clipboard access choice. When it is
@@ -50,6 +55,9 @@ public final class NSPasteboardAccess: @unchecked Sendable, PasteboardAccessing 
         }
         return PasteboardSnapshot(changeCount: start, items: items)
     }
+
+    @discardableResult
+    public func clear() -> Int { pasteboard.clearContents() }
 
     @discardableResult
     public func write(_ request: PasteboardWriteRequest) throws -> Int {

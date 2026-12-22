@@ -15,6 +15,7 @@ final class HoverRevealMonitor {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var state = NotchHoverState()
     private var targets: [CGRect] = []
+    private var targetsCheckedAt: TimeInterval = 0
     private var isEnabled = false
     private var isActive = true
     private var delay = HoverReveal.default.delay
@@ -51,6 +52,8 @@ final class HoverRevealMonitor {
                 forName: name, object: nil, queue: .main
             ) { [weak self] _ in MainActor.assumeIsolated { self?.refreshTargets() } })
         }
+        // The monitors report every movement and a one-shot timer completes a dwell. This
+        // one catches what they miss, and has to be as quick as the shortest wait offered.
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sample() }
         }
@@ -80,8 +83,22 @@ final class HoverRevealMonitor {
         cancelDeadline()
     }
 
+    private static func currentTargets() -> [CGRect] {
+        NSScreen.screens.map { PanelGeometry.triggerRect(for: ScreenGeometry.geometry(for: $0)) }.filter { !$0.isEmpty }
+    }
+
+    /// What macOS reports about a screen can still be old in the moment it announces a
+    /// change, such as entering a full-screen application. Looking again now and then keeps
+    /// one stale answer from disabling the notch until the next change.
+    private func checkTargets(now: TimeInterval) {
+        guard now - targetsCheckedAt >= 1 else { return }
+        targetsCheckedAt = now
+        if Self.currentTargets() != targets { refreshTargets() }
+    }
+
     private func refreshTargets() {
-        targets = NSScreen.screens.map { PanelGeometry.triggerRect(for: ScreenGeometry.geometry(for: $0)) }.filter { !$0.isEmpty }
+        targets = Self.currentTargets()
+        targetsCheckedAt = ProcessInfo.processInfo.systemUptime
         state.reset()
         cancelDeadline()
     }
@@ -96,6 +113,7 @@ final class HoverRevealMonitor {
     private func sample() {
         guard isEnabled, isActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        checkTargets(now: now)
         guard let deadline = state.update(point: NSEvent.mouseLocation, targets: targets, now: now, delay: delay) else {
             cancelDeadline()
             return

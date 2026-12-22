@@ -22,18 +22,23 @@ Intel & Apple Silicon · macOS 14+ · [MIT licensed](LICENSE) · [Website](https
 
 - **Formatting that stays with your clips.** Edit text with headings, lists, checklists, tables, colors, and inline styles. Preview and copy Apple Notes with formatting; Notes stay read-only.
 - **A clipboard at your pointer.** Hold ⌥Space, point at a card, and release to copy. Preview recent clips and images, and scroll or press ← → for older copies.
-- **Find that copy.** Search text, links, images, and files, or filter by the app they came from.
+- **Find that copy.** Search text, links, images, and files, or filter by the app they came from. Accents don't matter: "resume" finds "Résumé".
 - **Save your favorites.** Pin useful clips and keep reusable snippets in Collection.
-- **See more at a glance.** Preview images, highlighted code, and colors with HEX/RGB copy controls.
+- **See more at a glance.** Preview images, highlighted code, and colors with HEX/RGB copy controls. Use ← → to leaf through previews, and see search matches marked on the cards.
 - **Make quick edits.** Update saved text and labels without switching apps.
+- **Copy it the way you need it.** Copy without formatting, change case, format JSON, encode a URL, sort lines, or copy the text inside an image. Your saved card stays as it was.
+- **Keep passwords apart.** Store them encrypted, and copy one after Touch ID. It is hidden from clipboard managers and leaves the clipboard after 45 seconds.
+- **Change your mind.** Bring a deleted card back with **Undo** or ⌘Z.
 - **Bring your notes along.** Browse and search Apple Notes with **All**, **On My Mac**, and **iCloud** filters. Kopi only reads and copies notes; make edits in Apple Notes.
-- **Stay in control.** Local clipboard history, app exclusions, pause controls, and adjustable retention.
+- **Stay in control.** Local clipboard history, app exclusions, pause from the menu bar, and retention from one session to forever. Copies that password managers mark as confidential are never read or saved.
 
 ## Made to stay out of your way
 
+The panel swings down from the top of the screen, cards lean toward your pointer, and tabs and previews turn into place. Kopi follows **Reduce Motion** in macOS, and you can switch off **3D effects** in **Settings → Opening**.
+
 Open Kopi from the menu bar, hover over your MacBook notch or the top-center edge of any display, or press **⌥⌘V**.
-Click a card to copy it, press **Return** to copy, or **Space** for a closer look.
-Radial clipboard is on by default. Use **↑ ↓** or **1–8** to select a clip, **Return** to confirm, and **Esc** to cancel. Choose copy-only mode, change its hold shortcut, or switch it off in **Settings → Opening**.
+Click a card to copy it, or select one with the arrow keys and press **Return** to copy, **⇧⌘C** to copy plain text, or **Space** for a closer look. **⌘O** opens a link or file, and **⌘⌫** deletes a card. All shortcuts are listed in **Settings → Shortcuts**.
+Radial clipboard is on by default. Tap the shortcut instead of holding it to keep the wheel open. Use **↑ ↓** or **1–8** to select a clip, **Return** to confirm, and **Esc** to cancel. Choose copy-only mode, change its hold shortcut, or switch it off in **Settings → Opening**.
 Select a clip to copy it, then press ⌘V in your destination app.
 
 | Colors, without the guesswork | Your clipboard, your choices |

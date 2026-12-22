@@ -21,6 +21,18 @@ public enum CardTimestamp {
         return absolute(date, calendar: calendar)
     }
 
+    /// The same in as few characters as a card has room for: "now", "5m", "3h",
+    /// "Yesterday", then the day, with the year only when it is another one.
+    public static func short(for date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 60 { return "now" }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        if days == 0 { return elapsed < 3600 ? "\(Int(elapsed / 60))m" : "\(Int(elapsed / 3600))h" }
+        if days == 1 { return "Yesterday" }
+        let isThisYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        return formatter(isThisYear ? .day : .dayAndYear, calendar: calendar).string(from: date)
+    }
+
     /// Absolute date, for previews where the exact moment matters.
     public static func absolute(_ date: Date, calendar: Calendar = .current) -> String {
         formatter(.absolute, calendar: calendar).string(from: date)
@@ -34,6 +46,8 @@ public enum CardTimestamp {
     private enum Format: String {
         case absolute
         case detailed
+        case day = "dMMM"
+        case dayAndYear = "dMMMy"
     }
 
     /// Building a `DateFormatter` costs far more than using one, and these run once per
@@ -45,8 +59,13 @@ public enum CardTimestamp {
             let formatter = DateFormatter()
             formatter.locale = locale
             formatter.timeZone = calendar.timeZone
-            formatter.dateStyle = .medium
-            formatter.timeStyle = format == .absolute ? .none : .short
+            switch format {
+            case .absolute, .detailed:
+                formatter.dateStyle = .medium
+                formatter.timeStyle = format == .absolute ? .none : .short
+            case .day, .dayAndYear:
+                formatter.setLocalizedDateFormatFromTemplate(format.rawValue)
+            }
             return formatter
         }
     }

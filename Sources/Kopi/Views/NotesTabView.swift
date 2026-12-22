@@ -10,6 +10,8 @@ struct NotesTabView: View {
     let commands: PanelCommands
     @Environment(\.colorSchemeContrast) private var contrast
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Group {
             switch model.state {
@@ -123,17 +125,32 @@ struct NotesTabView: View {
                 )
             } else {
                 GeometryReader { proxy in
-                    ScrollView {
-                        LazyVGrid(columns: ClipboardTabView.columns(for: proxy.size.width, compact: compactCards), spacing: KopiTheme.cardSpacing) {
-                            ForEach(model.filteredNotes) { note in
-                                NoteCardView(note: note, model: model, commands: commands)
-                                    .id(note.id)
+                    let columns = ClipboardTabView.columns(for: proxy.size.width, compact: compactCards)
+                    let cardWidth = ClipboardTabView.cardWidth(in: proxy.size.width, columns: columns.count)
+                    ScrollViewReader { scroller in
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: KopiTheme.cardSpacing) {
+                                ForEach(model.filteredNotes) { note in
+                                    NoteCardView(note: note, model: model, width: cardWidth,
+                                                 isSelected: model.selection == note.id,
+                                                 folderName: note.folderName ?? model.folderName(for: note.folderID) ?? "Notes",
+                                                 timestamp: CardTimestamp.description(for: note.modificationDate),
+                                                 searchText: model.searchText)
+                                        .equatable()
+                                        // Known in advance, as in the clipboard grid.
+                                        .frame(width: cardWidth, height: cardHeight)
+                                }
                             }
+                            .padding(.horizontal, KopiTheme.contentPadding)
+                            .padding(.top, 4)
+                            .padding(.bottom, 10)
                         }
-                        .padding(.horizontal, KopiTheme.contentPadding)
-                        .padding(.top, 4)
-                        .padding(.bottom, 10)
+                        .onChange(of: model.scrollRequest) { _, request in
+                            guard let request else { return }
+                            withAnimation(reduceMotion ? nil : KopiMotion.expansion) { scroller.scrollTo(request.noteID) }
+                        }
                     }
+                    .onChange(of: columns.count, initial: true) { _, count in model.gridColumns = count }
                 }
             }
         }
@@ -147,6 +164,7 @@ struct NotesTabView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .frame(width: 260)
             .accessibilityLabel("Filter notes by account location")
             Spacer(minLength: 8)
@@ -181,16 +199,30 @@ struct NotesTabView: View {
 }
 
 /// One note: title, excerpt, folder and modification date.
-struct NoteCardView: View {
+///
+/// Like a clipboard card it takes what it shows as values, so the regular sync with Apple
+/// Notes does not redraw every card.
+struct NoteCardView: View, Equatable {
     @Environment(\.kopiCardHeight) private var cardHeight
     let note: NotesNoteMetadata
-    @ObservedObject var model: NotesTabViewModel
-    let commands: PanelCommands
+    let model: NotesTabViewModel
+    let width: CGFloat
+    let isSelected: Bool
+    let folderName: String
+    let timestamp: String
+    let searchText: String
     @StateObject private var hover = PanelState(false)
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+
+    nonisolated static func == (left: NoteCardView, right: NoteCardView) -> Bool {
+        left.note == right.note && left.width == right.width && left.isSelected == right.isSelected
+            && left.folderName == right.folderName && left.timestamp == right.timestamp && left.searchText == right.searchText
+    }
 
     private var isHovering: Bool { hover.value }
+    private var controls: LiveControls { LiveControls(isHovering: isHovering, isVoiceOverOn: isVoiceOverOn) }
 
     var body: some View {
         interactiveCard
@@ -209,9 +241,10 @@ struct NoteCardView: View {
         .onTapGesture { Task { await model.copyText(of: note) } }
         .onDrag { model.dragProvider(for: note) }
         .overlay(alignment: .topTrailing) {
-            MaximiseCardButton(action: { Task { await model.preparePreview(note) } }, isFocused: model.selection == note.id || isHovering)
+            MaximiseCardButton(action: { Task { await model.preparePreview(note) } }, isFocused: isSelected || isHovering, isLive: controls.areLive)
             .padding(6)
         }
+        .modifier(CardTilt(size: CGSize(width: width, height: cardHeight)))
         .contextMenu { actions }
         .onHover { hover.value = $0 }
         .animation(KopiMotion.animation(KopiMotion.hover, reduceMotion: reduceMotion), value: isHovering)
@@ -224,18 +257,17 @@ struct NoteCardView: View {
         }
         .frame(height: cardHeight)
         .background {
-            (isHovering ? KopiTheme.hoverCardSurface : KopiTheme.cardSurface)
+            shape.fill(isSelected ? KopiTheme.selectedCardSurface : (isHovering ? KopiTheme.hoverCardSurface : KopiTheme.cardSurface))
                 .overlay {
-                    LinearGradient(
+                    shape.fill(LinearGradient(
                         colors: [KopiTheme.surfaceHighlight, .clear],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
-                    )
+                    ))
                     .allowsHitTesting(false)
                 }
         }
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(KopiTheme.cardBorder(isSelected: model.selection == note.id, isHovering: isHovering, contrast: contrast), lineWidth: 1))
+        .overlay(shape.strokeBorder(KopiTheme.cardBorder(isSelected: isSelected, isHovering: isHovering, contrast: contrast), lineWidth: isSelected ? 2 : 1))
         .background {
             if isHovering {
                 shape.fill(KopiTheme.cardSurface)
@@ -249,7 +281,6 @@ struct NoteCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
                 Image(systemName: note.isProtected ? "lock.fill" : "note.text")
-                    .kopiTooltip(note.isProtected ? "Locked note" : "Apple Notes")
                     .foregroundStyle(note.isProtected ? Color.orange : KopiTheme.accent)
                     .frame(width: 20, height: 20)
                     .background {
@@ -259,18 +290,18 @@ struct NoteCardView: View {
                 Text("Apple Notes")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                if note.isShared { Image(systemName: "person.2.fill").accessibilityLabel("Shared").kopiTooltip("Shared note") }
+                if note.isShared { Image(systemName: "person.2.fill").accessibilityLabel("Shared") }
                 if note.hasRichContent || note.attachmentCount > 0 {
-                    Image(systemName: "paperclip").accessibilityLabel("Rich content").kopiTooltip("Rich content")
+                    Image(systemName: "paperclip").accessibilityLabel("Rich content")
                 }
             }
             .font(.system(size: 9.5, weight: .medium))
             .padding(.trailing, 24)
-            Text(note.title.isEmpty ? "Untitled" : note.title)
+            Text(note.title.isEmpty ? "Untitled" : note.title, matching: searchText)
                 .font(.system(size: 13, weight: .semibold))
                 .lineSpacing(1)
                 .lineLimit(2)
-            Text(note.isProtected ? "Unlock this note in Apple Notes." : note.excerpt)
+            Text(note.isProtected ? "Unlock this note in Apple Notes." : note.excerpt, matching: note.isProtected ? "" : searchText)
                 .font(.system(size: 11))
                 .lineSpacing(1.5)
                 .foregroundStyle(.secondary)
@@ -285,15 +316,15 @@ struct NoteCardView: View {
 
     private var cardFooter: some View {
         HStack(spacing: 5) {
-            Image(systemName: "folder").kopiTooltip("Notes folder")
-            Text(note.folderName ?? model.folderName(for: note.folderID) ?? "Notes")
+            Image(systemName: "folder")
+            Text(folderName)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Text(CardTimestamp.description(for: note.modificationDate))
+            Text(timestamp)
                 .font(.system(size: 9, weight: .medium))
                 .monospacedDigit()
                 .lineLimit(1)
-            CardActionsMenu(title: "Note actions") {
+            CardActionsMenu(title: "Note actions", isLive: controls.areLive) {
                 actions
             }
     }
@@ -301,7 +332,8 @@ struct NoteCardView: View {
     .foregroundStyle(.secondary)
     .padding(.horizontal, KopiTheme.cardPadding)
     .frame(height: KopiTheme.cardFooterHeight)
-    .background(KopiTheme.insetSurface.opacity(0.42))
+    .background(KopiTheme.insetSurface.opacity(0.42), in: UnevenRoundedRectangle(
+        bottomLeadingRadius: KopiTheme.cardCornerRadius, bottomTrailingRadius: KopiTheme.cardCornerRadius, style: .continuous))
     .overlay(alignment: .top) {
         Rectangle()
             .fill(KopiTheme.border(contrast: contrast).opacity(0.55))
@@ -325,11 +357,12 @@ struct NoteCardView: View {
 /// Larger preview of one note, with its body.
 struct NotesPreviewView: View {
     @ObservedObject var model: NotesTabViewModel
+    let preview: NotesTabViewModel.Preview
     let commands: PanelCommands
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        if let preview = model.preview {
+        Group {
             GeometryReader { proxy in
                 let text = preview.error ?? preview.note?.plainText ?? preview.metadata.excerpt
                 let size = preview.richText.map { FocusPreviewSizing.richText($0, available: proxy.size) } ?? FocusPreviewSizing.text(text, available: proxy.size)
@@ -366,6 +399,7 @@ struct NotesPreviewView: View {
                         }
                     }
                     .frame(width: size.width, height: size.height)
+                    .modifier(TurnOnChange(value: preview.id, direction: { _, _ in model.previewTurn }, degrees: 30, travel: 60))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

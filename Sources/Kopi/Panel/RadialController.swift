@@ -8,6 +8,11 @@ final class RadialState: ObservableObject {
     @Published var selected: Int?
     @Published var controlsY = RadialGeometry.dockCenterY
     @Published var page = 0
+    /// The page whose cards are on the wheel, which follows `page` once they are loaded.
+    @Published var shownPage = 0
+    @Published var usesDepthEffects = true
+    /// The wheel stays open without the key being held.
+    @Published var isLatched = false
     @Published var totalCount = 0
     @Published var loading = false
     @Published var presented = false
@@ -42,6 +47,9 @@ final class RadialController {
     private var activationPoint = NSPoint.zero
     private var lastPointer = NSPoint.zero
     private var isOpen = false
+    private var isLatched = false
+    private var keyboardWatch = KeyboardWatch()
+    private var openedAt = Date.distantPast
     private var cache: [Int: HistoryPageResult] = [:]
 
     init(store: HistoryStore, service: ClipboardService, previews: PreviewStore, panel: PanelController) {
@@ -51,26 +59,54 @@ final class RadialController {
         clipboardPanel = panel
     }
 
-    func configure(enabled: Bool, trigger: RadialTrigger) {
+    func configure(enabled: Bool, trigger: RadialTrigger, usesDepthEffects: Bool) {
+        if state.usesDepthEffects != usesDepthEffects { state.usesDepthEffects = usesDepthEffects }
+        toast.usesDepthEffects = usesDepthEffects
         if !enabled || state.trigger != trigger { finish(commit: false) }
         state.trigger = trigger
         let registered = hotkey.register(enabled ? trigger.hotkey : nil,
-            onPress: { [weak self] in self?.open() },
-            onRelease: { [weak self] in self?.finish(commit: true) })
+            onPress: { [weak self] in self?.press() },
+            onRelease: { [weak self] in self?.release() })
         if enabled && !registered {
             toast.show("Radial shortcut \(trigger.title) is already in use", on: ScreenGeometry.displayUnderPointer())
         }
     }
 
-    func show() { open() }
+    /// From a button, with no key to let go of, so the wheel stays until it is used.
+    func show() {
+        open()
+        isLatched = isOpen
+    }
+
+    /// A second press takes what is selected on a wheel that stayed open.
+    private func press() {
+        if isOpen, isLatched { finish(commit: true) } else { open() }
+    }
+
+    private func release() {
+        guard isOpen, !isLatched else { return }
+        if RadialHold.staysOpen(after: Date().timeIntervalSince(openedAt), hasSelection: state.selected != nil) {
+            isLatched = true
+            state.isLatched = true
+            PanelDiagnostics.event("Radial picker stays open after a tap")
+        } else {
+            finish(commit: true)
+        }
+    }
 
     private func open() {
         guard !isOpen, clipboardPanel?.isVisible != true else { return }
         isOpen = true
+        isLatched = false
+        state.isLatched = false
+        openedAt = Date()
+        keyboardWatch = KeyboardWatch()
+        PanelDiagnostics.event("Opening radial picker")
         generation = UUID()
         cache.removeAll()
         target = NSWorkspace.shared.frontmostApplication
         state.page = 0
+        state.shownPage = 0
         state.totalCount = 0
         state.items = []
         state.selected = nil
@@ -92,15 +128,14 @@ final class RadialController {
             page: { [weak self] delta in self?.switchPage(delta) },
             cancel: { [weak self] in self?.finish(commit: false) }))
         window.setFrame(NSRect(x: center.x - width / 2, y: center.y - below, width: width, height: height), display: true)
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        window.present()
         activationPoint = pointer
         lastPointer = pointer
         load()
         state.presented = true
         (window.contentView as? RadialWindowContent)?.setPresented(true)
         resignObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.finish(commit: false, restoreFocus: false) }
+            MainActor.assumeIsolated { self?.keyboardDidLeave() }
         }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return event }
@@ -138,6 +173,20 @@ final class RadialController {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    /// The wheel closes when the user goes somewhere else, not because the application behind
+    /// it reached for the keyboard while the shortcut is still held.
+    private func keyboardDidLeave() {
+        let opening = openedAt
+        DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardWatch.settlingTime) { [weak self] in
+            guard let self, self.isOpen, self.openedAt == opening, self.window?.isKeyWindow == false else { return }
+            if self.keyboardWatch.response(closesOnOutsideClick: true) == .takeBack {
+                self.window?.present()
+            } else {
+                self.finish(commit: false, restoreFocus: false)
+            }
+        }
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
@@ -214,6 +263,7 @@ final class RadialController {
     }
 
     private func apply(_ result: HistoryPageResult) {
+        state.shownPage = state.page
         state.items = result.items
         state.totalCount = result.totalCount
         state.loading = false
@@ -226,6 +276,7 @@ final class RadialController {
             if let chosen { state.selected = chosen } else { updateSelection() }
         }
         let item = commit ? state.selectedItem : nil
+        PanelDiagnostics.event("Closing radial picker: \(item != nil ? "copying" : (commit ? "nothing selected" : "cancelled"))")
         isOpen = false
         generation = UUID()
         loadTask?.cancel()
@@ -244,12 +295,12 @@ final class RadialController {
             let canRestore = generation == closing && !isOpen
             if canRestore { window?.orderOut(nil) }
             guard let item else {
-                if canRestore, restoreFocus, let target, target.processIdentifier != ProcessInfo.processInfo.processIdentifier { target.activate() }
+                if canRestore, restoreFocus, NSApp.isActive, let target, target.processIdentifier != ProcessInfo.processInfo.processIdentifier { target.activate() }
                 return
             }
             do {
                 _ = try await service.copyToPasteboard(item.id)
-                if generation == closing, !isOpen, restoreFocus, let target, !target.isTerminated { target.activate() }
+                if generation == closing, !isOpen, restoreFocus, NSApp.isActive, let target, !target.isTerminated { target.activate() }
                 toast.show("Copied to clipboard", on: ScreenGeometry.displayUnderPointer())
             } catch {
                 toast.show("Couldn’t copy this card", on: ScreenGeometry.displayUnderPointer())

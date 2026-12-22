@@ -11,6 +11,10 @@ enum HistoryStoreSchema {
         migrator.registerMigration("v2") { db in
             try db.execute(sql: schemaV2)
         }
+        migrator.registerMigration("v3") { db in
+            try refoldSearchText(db)
+            try db.execute(sql: schemaV3)
+        }
         try migrator.migrate(writer)
     }
 
@@ -101,6 +105,29 @@ enum HistoryStoreSchema {
     ALTER TABLE clip_item ADD COLUMN is_collection INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX clip_item_collection ON clip_item(is_collection, last_copied_at DESC);
     """
+
+    /// Indexes for the questions the panel asks on every reload. Without them SQLite
+    /// reads past each card's stored text to reach the columns behind it, so a history
+    /// of large copies made every reload slower.
+    private static let schemaV3 = """
+    CREATE INDEX clip_item_kind ON clip_item(kind, is_collection, last_copied_at DESC);
+    CREATE INDEX clip_item_source_app ON clip_item(source_app_bundle_id, source_app_name);
+    CREATE INDEX clip_asset_path ON clip_asset(relative_path);
+    """
+
+    /// Stored search text follows the folding rules of ``ClipboardSearchText``, so cards
+    /// saved before accents were folded are found by the same queries as new ones.
+    private static func refoldSearchText(_ db: Database) throws {
+        for rowID in try Int64.fetchAll(db, sql: "SELECT row_id FROM clip_item") {
+            guard let text = try String.fetchOne(db, sql: "SELECT search_text FROM clip_item WHERE row_id = ?", arguments: [rowID]) else { continue }
+            let folded = ClipboardSearchText.folded(text)
+            let stored = try String.fetchOne(db, sql: "SELECT search_text_folded FROM clip_item WHERE row_id = ?", arguments: [rowID])
+            // Compared by bytes: Swift treats differently composed text as equal.
+            guard stored.map({ !$0.utf8.elementsEqual(folded.utf8) }) ?? true else { continue }
+            try db.execute(sql: "UPDATE clip_item SET search_text_folded = ? WHERE row_id = ?", arguments: [folded, rowID])
+            try HistoryStore.indexSearchText(db, rowID: rowID, foldedText: folded)
+        }
+    }
 }
 
 /// Keys of the `kopi_metadata` table.

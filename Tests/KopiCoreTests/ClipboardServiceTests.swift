@@ -136,7 +136,7 @@ struct ClipboardServiceTests {
         #expect(harness.pasteboard.snapshotReadCount == 2)
     }
 
-    @Test("Paused capture ignores changes and resumes with the latest content")
+    @Test("What was copied during a pause is never saved, and saving resumes with the next copy")
     func pausedCapture() async throws {
         let harness = try await CaptureHarness()
         await harness.service.start()
@@ -161,8 +161,13 @@ struct ClipboardServiceTests {
         #expect(harness.ticker.scheduleCount == 2)
         #expect(await harness.ticker.fire())
 
+        #expect(await harness.service.lastOutcome == .unchanged(changeCount: 2))
+        #expect(harness.pasteboard.snapshotReadCount == 0)
+
+        harness.pasteboard.copyText("copied after resuming")
+        #expect(await harness.ticker.fire())
         let captured = await harness.service.lastOutcome
-        #expect(captured?.summary?.excerpt == "second copy while paused")
+        #expect(captured?.summary?.excerpt == "copied after resuming")
         count = try await harness.workspace.store.count()
         #expect(count == 1)
     }
@@ -228,6 +233,7 @@ struct ClipboardServiceTests {
 
         // An application that is not on the list is captured as usual.
         harness.frontmostApp.current = SourceAppInfo(bundleIdentifier: "com.apple.Safari", name: "Safari")
+        await harness.service.tick()
         harness.pasteboard.copyText("public content")
         let captured = await harness.service.tick()
         #expect(captured.insertionResult?.didCreateItem == true)

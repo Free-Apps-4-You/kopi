@@ -25,6 +25,8 @@ public struct PanelKeyEvent: Sendable, Hashable {
     public var visibleCardCount: Int
     /// The collection shelf is the section on show.
     public var isCollectionShown: Bool
+    /// A deletion can still be undone.
+    public var canUndoDeletion: Bool
 
     public init(
         keyCode: UInt16,
@@ -34,7 +36,8 @@ public struct PanelKeyEvent: Sendable, Hashable {
         isTextEditing: Bool = false,
         hasVisibleCard: Bool = false,
         visibleCardCount: Int = 0,
-        isCollectionShown: Bool = false
+        isCollectionShown: Bool = false,
+        canUndoDeletion: Bool = false
     ) {
         self.keyCode = keyCode
         self.characters = characters
@@ -44,6 +47,29 @@ public struct PanelKeyEvent: Sendable, Hashable {
         self.hasVisibleCard = hasVisibleCard
         self.visibleCardCount = visibleCardCount
         self.isCollectionShown = isCollectionShown
+        self.canUndoDeletion = canUndoDeletion
+    }
+}
+
+/// Where an arrow key moves the selection in the grid.
+public enum GridDirection: Sendable, Hashable, CaseIterable {
+    case left, right, up, down
+
+    /// The position the selection moves to among `count` cards in rows of `columns`. The
+    /// first press selects the first card; at an edge the selection stays where it is.
+    public func destination(from index: Int?, count: Int, columns: Int) -> Int? {
+        guard count > 0 else { return nil }
+        guard let index, (0..<count).contains(index) else { return 0 }
+        let columns = max(1, columns)
+        switch self {
+        case .left: return max(0, index - 1)
+        case .right: return min(count - 1, index + 1)
+        case .up: return index >= columns ? index - columns : index
+        case .down:
+            if index + columns < count { return index + columns }
+            // The last row may be shorter than the column the selection is in.
+            return index / columns < (count - 1) / columns ? count - 1 : index
+        }
     }
 }
 
@@ -53,6 +79,13 @@ public enum PanelKeyAction: Sendable, Hashable {
     case closePreview
     case cancelEditor
     case copySelection
+    /// Copies the text of the selected card without its formatting.
+    case copySelectionAsPlainText
+    case moveSelection(GridDirection)
+    case deleteSelection
+    case undoDeletion
+    /// Opens the selected link or file in its own application.
+    case openSelection
     case togglePreview
     case editSelection
     case togglePin
@@ -63,8 +96,9 @@ public enum PanelKeyAction: Sendable, Hashable {
     case none
 }
 
-/// Keyboard interaction of the panel: Return copies, ⌘C copies, Space previews,
-/// ⌘E edits, ⌘P pins and, on the collection shelf, ⌘V collects a copy.
+/// Keyboard interaction of the panel: the arrow keys select, Return and ⌘C copy, ⇧⌘C
+/// copies plain text, Space previews, ⌘E edits, ⌘P pins, ⌘O opens, ⌘⌫ deletes, ⌘Z undoes
+/// a deletion and, on the collection shelf, ⌘V collects a copy.
 ///
 /// Kept apart from AppKit so every key the panel reacts to can be checked as data.
 public enum PanelKeyBindings {
@@ -76,6 +110,10 @@ public enum PanelKeyBindings {
     public static let eKeyCode: UInt16 = 14
     public static let pKeyCode: UInt16 = 35
     public static let vKeyCode: UInt16 = 9
+    public static let oKeyCode: UInt16 = 31
+    public static let zKeyCode: UInt16 = 6
+    public static let deleteKeyCode: UInt16 = 51
+    private static let arrows: [UInt16: GridDirection] = [123: .left, 124: .right, 125: .down, 126: .up]
     /// Virtual key codes of the top-row digits "1" … "9".
     public static let digitKeyCodes: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
 
@@ -88,9 +126,18 @@ public enum PanelKeyBindings {
             if event.keyCode == returnKeyCode || event.keyCode == keypadEnterKeyCode {
                 return event.hasVisibleCard ? .copySelection : .none
             }
+            // Up and down stay with the preview, which may be scrolling.
+            if event.modifiers.isEmpty, let direction = arrows[event.keyCode], direction == .left || direction == .right {
+                return event.hasVisibleCard ? .moveSelection(direction) : .none
+            }
             return .none
         }
 
+        if event.modifiers.isEmpty, let direction = arrows[event.keyCode] {
+            // While a search is being typed, left and right move through its text.
+            let belongsToText = event.isTextEditing && (direction == .left || direction == .right)
+            return event.hasVisibleCard && !belongsToText ? .moveSelection(direction) : .none
+        }
         if event.keyCode == escapeKeyCode {
             return .dismiss
         }
@@ -102,6 +149,10 @@ public enum PanelKeyBindings {
             case cKeyCode: return event.hasVisibleCard ? .copySelection : .none
             case eKeyCode: return event.hasVisibleCard ? .editSelection : .none
             case pKeyCode: return event.hasVisibleCard ? .togglePin : .none
+            case oKeyCode: return event.hasVisibleCard ? .openSelection : .none
+            // Both keys edit the text of a search that is being typed.
+            case deleteKeyCode: return event.hasVisibleCard && !event.isTextEditing ? .deleteSelection : .none
+            case zKeyCode: return event.canUndoDeletion && !event.isTextEditing ? .undoDeletion : .none
             case vKeyCode: return event.isCollectionShown && !event.isTextEditing ? .pasteIntoCollection : .none
             default:
                 if let index = digitKeyCodes.firstIndex(of: event.keyCode), index < event.visibleCardCount {
@@ -109,6 +160,9 @@ public enum PanelKeyBindings {
                 }
                 return .none
             }
+        }
+        if event.modifiers == [.command, .shift], event.keyCode == cKeyCode {
+            return event.hasVisibleCard ? .copySelectionAsPlainText : .none
         }
         if event.keyCode == spaceKeyCode {
             // A space belongs to whatever the user is typing.

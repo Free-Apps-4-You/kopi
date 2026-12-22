@@ -207,7 +207,6 @@ struct KindBadge: View {
         .overlay(Capsule().strokeBorder(KopiTheme.border(contrast: contrast).opacity(0.65), lineWidth: 0.5))
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: true, vertical: false)
-        .kopiTooltip(kind.displayName)
     }
 
     static func symbol(for kind: ClipboardItemKind) -> String {
@@ -236,8 +235,21 @@ struct QuickPasteBadge: View {
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(KopiTheme.chipSurface))
             .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(KopiTheme.border(contrast: contrast), lineWidth: 0.5))
             .opacity(isProminent ? 1 : 0.65)
-            .kopiTooltip("Paste item \(position) with ⌘\(position)")
+            .kopiTooltip("Copy item \(position) with ⌘\(position)")
             .accessibilityHidden(true)
+    }
+}
+
+/// Takes the place of the shortcut hint for a moment after a card was copied.
+struct CopiedBadge: View {
+    var body: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(KopiTheme.onAccent)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .background(KopiTheme.accent, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .accessibilityLabel("Copied")
     }
 }
 
@@ -405,9 +417,10 @@ struct PanelSearchInput: NSViewRepresentable {
 
 /// Bottom strip of the panel: the keyboard hints and the last action's outcome.
 struct PanelStatusBar: View {
-    let hints: String
+    let hints: PanelHints
     let status: PanelViewModel.StatusMessage?
     let captureState: ClipboardCaptureState
+    var onUndo: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -435,6 +448,13 @@ struct PanelStatusBar: View {
                 .font(.system(size: 10, weight: .medium))
                 .lineLimit(1)
                 .kopiTooltip(status.text)
+            if status.offersUndo {
+                Button("Undo", action: onUndo)
+                    .buttonStyle(KopiPressStyle())
+                    .font(.system(size: 10, weight: .semibold))
+                    .underline()
+                    .kopiTooltip("Bring the card back (⌘Z)")
+            }
         }
         .foregroundStyle(status.isError ? Color.orange : KopiTheme.accent)
     }
@@ -452,12 +472,17 @@ struct PanelStatusBar: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
         } else {
-            Text(hints)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .kopiTooltip(hints)
+            switch hints {
+            case .keys(let keys):
+                KeyHintBar(hints: keys).equatable()
+            case .note(let text):
+                Text(text)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .kopiTooltip(text)
+            }
         }
     }
 }
