@@ -182,19 +182,56 @@ enum RichTextCoding {
 
     /// Adapt ordinary document black to the system appearance, keeping explicit
     /// colored backgrounds and their contrasting foregrounds intact.
-    static func displayString(from document: RichTextDocument) -> NSAttributedString {
+    ///
+    /// - Parameter dropsPageBackground: Browsers copy the white, or black, of the page along with
+    ///   the text, which then stood on its card in a white box. Where the text is only shown
+    ///   that is left out. The copy itself keeps it, and so does the editor, which saves what it
+    ///   holds.
+    static func displayString(from document: RichTextDocument, dropsPageBackground: Bool = false) -> NSAttributedString {
         let text = NSMutableAttributedString(attributedString: attributedString(from: document))
         text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, span, _ in
             let foreground = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.deviceRGB)
             let style = attributes[.paragraphStyle] as? NSParagraphStyle
-            let background = attributes[.backgroundColor] as? NSColor
+            var background = attributes[.backgroundColor] as? NSColor
             let blockBackground = style?.textBlocks.compactMap(\.backgroundColor).first
+            if dropsPageBackground, blockBackground == nil, let color = background, isPageColor(color) {
+                text.removeAttribute(.backgroundColor, range: span)
+                background = nil
+                // Chosen for that background, and possibly invisible without it. Greys follow
+                // the appearance, and so does anything very dark or very light.
+                if let foreground {
+                    let parts = [foreground.redComponent, foreground.greenComponent, foreground.blueComponent]
+                    let isGrey = (parts.max() ?? 0) - (parts.min() ?? 0) < 0.2
+                    if !(0.12...0.75).contains(luminance(foreground)) {
+                        text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
+                        return
+                    }
+                    if isGrey {
+                        text.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: span)
+                        return
+                    }
+                }
+            }
             if background == nil, blockBackground == nil,
                foreground == nil || foreground.map({ $0.redComponent < 0.1 && $0.greenComponent < 0.1 && $0.blueComponent < 0.1 }) == true {
                 text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
             }
         }
         return text
+    }
+
+    /// White, black and the greys next to them, as pages use them. A marker pen is colourful.
+    private static func isPageColor(_ color: NSColor) -> Bool {
+        guard let color = color.usingColorSpace(.deviceRGB) else { return false }
+        let parts = [color.redComponent, color.greenComponent, color.blueComponent]
+        guard color.alphaComponent > 0.01, let low = parts.min(), let high = parts.max() else { return true }
+        return high - low < 0.09 && (low > 0.9 || high < 0.2)
+    }
+
+    /// How bright a colour looks, from 0 to 1.
+    private static func luminance(_ color: NSColor) -> CGFloat {
+        func linear(_ part: CGFloat) -> CGFloat { part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4) }
+        return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent) + 0.0722 * linear(color.blueComponent)
     }
 
     /// Bold and italic are applied to the system font, so edited text keeps the

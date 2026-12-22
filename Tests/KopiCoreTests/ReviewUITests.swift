@@ -168,6 +168,29 @@ struct ReviewUITests {
         #expect(RichTextCoding.withListMarkers(plain).string == plain.string)
     }
 
+    @Test("Text copied from a web page does not bring the page's white or black along")
+    func pageBackground() throws {
+        func shown(_ style: String, dropping: Bool = true) throws -> (background: NSColor?, foreground: NSColor?) {
+            let document = try #require(RichTextCoding.document(fromHTML: "<span style=\"\(style)\">R46P4</span>"))
+            let text = RichTextCoding.displayString(from: document, dropsPageBackground: dropping)
+            return (text.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor, text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+        }
+        for style in ["background-color: rgb(255, 255, 255); color: rgb(15, 23, 42)", "background-color: rgb(249, 250, 251); color: rgb(17, 24, 39)",
+                      "background-color: rgb(24, 24, 27); color: rgb(250, 250, 250)"] {
+            let result = try shown(style)
+            #expect(result.background == nil)
+            #expect(result.foreground == .labelColor)
+        }
+        #expect(try shown("background-color: rgb(249, 250, 251); color: rgb(100, 116, 139)").foreground == .secondaryLabelColor)
+        // Colours somebody chose stay: a coloured word, and a marker with its dark text.
+        let link = try shown("background-color: white; color: rgb(37, 99, 235)")
+        #expect(link.background == nil && link.foreground != .labelColor)
+        let marker = try shown("background-color: rgb(255, 243, 160); color: rgb(15, 23, 42)")
+        #expect(marker.background != nil && marker.foreground != .labelColor)
+        // The editor saves what it holds, so there everything is kept.
+        #expect(try shown("background-color: white; color: rgb(15, 23, 42)", dropping: false).background != nil)
+    }
+
     @Test("An editor on its way out does not take the keyboard back")
     func closingEditorKeepsQuiet() async throws {
         _ = NSApplication.shared
