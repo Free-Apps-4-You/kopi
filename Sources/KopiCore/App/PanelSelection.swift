@@ -100,9 +100,13 @@ public struct PanelSelection: Sendable, Hashable, Codable {
     }
 
     /// The query for one page of cards, or `nil` on Notes.
-    public func query(text: String = "", page: HistoryPage = HistoryPage(), sourceAppBundleIdentifier: String? = nil) -> HistoryQuery? {
+    public func query(
+        text: String = "", page: HistoryPage = HistoryPage(), sourceAppBundleIdentifier: String? = nil, folderID: ClipFolderID? = nil
+    ) -> HistoryQuery? {
         guard let scope else { return nil }
         return HistoryQuery(text: text, scope: scope, filter: filter, sort: sort, page: page,
-                            sourceAppBundleIdentifier: sourceAppBundleIdentifier)
+                            sourceAppBundleIdentifier: sourceAppBundleIdentifier,
+                            // Folders only exist on the collection shelf.
+                            folderID: scope == .collection ? folderID : nil)
     }
 }

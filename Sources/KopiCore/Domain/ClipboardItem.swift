@@ -16,6 +16,8 @@ public struct ClipboardItemSummary: Sendable, Hashable, Identifiable, Codable {
     public let isEdited: Bool
     /// On the collection shelf, which retention and Clear History leave alone.
     public let isCollection: Bool
+    /// Folder of the collection the card was put in.
+    public let folderID: ClipFolderID?
     public let createdAt: Date
     /// Time of the last external copy, which is what retention measures.
     public let lastCopiedAt: Date
@@ -34,6 +36,7 @@ public struct ClipboardItemSummary: Sendable, Hashable, Identifiable, Codable {
         pinnedAt: Date? = nil,
         isEdited: Bool = false,
         isCollection: Bool = false,
+        folderID: ClipFolderID? = nil,
         createdAt: Date,
         lastCopiedAt: Date,
         updatedAt: Date
@@ -50,6 +53,7 @@ public struct ClipboardItemSummary: Sendable, Hashable, Identifiable, Codable {
         self.pinnedAt = pinnedAt
         self.isEdited = isEdited
         self.isCollection = isCollection
+        self.folderID = folderID
         self.createdAt = createdAt
         self.lastCopiedAt = lastCopiedAt
         self.updatedAt = updatedAt

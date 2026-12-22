@@ -10,6 +10,7 @@ import Foundation
 enum PlainTextExtraction {
     static func plainText(fromHTML html: String) -> String {
         var output = String()
+        var tables: [HTMLTable] = []
         var index = html.startIndex
         while index < html.endIndex {
             let character = html[index]
@@ -21,9 +22,15 @@ enum PlainTextExtraction {
                     index = skipBlock(named: name, in: html, from: index)
                     continue
                 }
+                if HTMLTable.apply(tag: tag, name: name, to: &tables, output: &output) { continue }
                 if breaksLine(tag: tag, name: name) {
                     output.append("\n")
                 }
+                continue
+            }
+            // What stands between the cells is the layout of the markup, not content.
+            if character.isWhitespace, let table = tables.last, !table.isInCell {
+                index = html.index(after: index)
                 continue
             }
             if character == "&" {
@@ -38,6 +45,73 @@ enum PlainTextExtraction {
             index = html.index(after: index)
         }
         return normalize(output)
+    }
+
+    /// Keeps the cells of a table apart: a tab between the cells of a row and a line for
+    /// every row, which is what spreadsheets exchange. Without it `12` and `34` became `1234`.
+    private struct HTMLTable {
+        var isInRow = false
+        var isInCell = false
+        var cellCount = 0
+        /// Length of the output where the open cell began.
+        var cellStart = 0
+
+        /// Handles the tags that make up a table and reports whether `tag` was one.
+        static func apply(tag: String, name: String, to tables: inout [HTMLTable], output: inout String) -> Bool {
+            let isClosing = tag.hasPrefix("/")
+            switch name {
+            case "table":
+                if isClosing {
+                    guard !tables.isEmpty else { return false }
+                    tables[tables.count - 1].endRow(&output)
+                    tables.removeLast()
+                } else {
+                    // A table in the middle of a line begins below it.
+                    if let last = output.last, last != "\n", last != "\t" { output.append("\n") }
+                    tables.append(HTMLTable())
+                }
+            case "tr":
+                guard !tables.isEmpty else { return false }
+                tables[tables.count - 1].endRow(&output)
+                tables[tables.count - 1].isInRow = !isClosing
+            case "td", "th":
+                guard !tables.isEmpty else { return false }
+                tables[tables.count - 1].endCell(&output)
+                if !isClosing { tables[tables.count - 1].beginCell(&output) }
+            case "caption":
+                guard !tables.isEmpty else { return false }
+                // A line of its own above the rows.
+                tables[tables.count - 1].endCell(&output)
+                tables[tables.count - 1].isInCell = !isClosing
+                tables[tables.count - 1].cellStart = output.utf8.count
+                if isClosing { output.append("\n") }
+            default:
+                return false
+            }
+            return true
+        }
+
+        private mutating func beginCell(_ output: inout String) {
+            if cellCount > 0 { output.append("\t") }
+            isInRow = true
+            isInCell = true
+            cellCount += 1
+            cellStart = output.utf8.count
+        }
+
+        /// The closing tags of paragraphs inside a cell end its text, not the row.
+        private mutating func endCell(_ output: inout String) {
+            guard isInCell else { return }
+            isInCell = false
+            while output.utf8.count > cellStart, let last = output.last, last.isWhitespace { output.removeLast() }
+        }
+
+        private mutating func endRow(_ output: inout String) {
+            endCell(&output)
+            if isInRow, cellCount > 0 { output.append("\n") }
+            isInRow = false
+            cellCount = 0
+        }
     }
 
     static func plainText(fromRTF rtf: Data) -> String {

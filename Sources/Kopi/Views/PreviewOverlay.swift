@@ -177,14 +177,10 @@ struct PreviewOverlay: View {
     private func actions(_ preview: PanelViewModel.PreviewState) -> some View {
         let summary = preview.detail?.summary ?? model.summary(for: preview.itemID)
         return HStack(spacing: 4) {
-            Button { commands.copy(preview.itemID) } label: { Label("Copy", systemImage: "doc.on.doc") }
-                .kopiTooltip("Copy")
-            Button { Task { await model.beginEditing(preview.itemID) } } label: { Label("Edit", systemImage: "pencil") }
-                .kopiTooltip("Edit")
-            if let summary {
-                Button { Task { await model.togglePin(summary.id) } } label: {
-                    Label(summary.isPinned ? "Unpin" : "Pin", systemImage: summary.isPinned ? "pin.slash" : "pin")
-                }.kopiTooltip(summary.isPinned ? "Unpin" : "Pin")
+            // With their names where there is room, as symbols in a small preview.
+            ViewThatFits(in: .horizontal) {
+                cardActions(preview, summary: summary).labelStyle(.titleAndIcon).buttonStyle(KopiActionButtonStyle(isCompact: true))
+                cardActions(preview, summary: summary)
             }
             Spacer(minLength: 4)
             if preview.detail?.summary.kind == .image {
@@ -199,6 +195,25 @@ struct PreviewOverlay: View {
         .buttonStyle(KopiIconButtonStyle(size: 22))
         .font(.system(size: 12))
         .frame(height: 28)
+    }
+
+    private func cardActions(_ preview: PanelViewModel.PreviewState, summary: ClipboardItemSummary?) -> some View {
+        HStack(spacing: 5) {
+            Button { commands.copy(preview.itemID) } label: { Label("Copy", systemImage: "doc.on.doc") }
+                .kopiTooltip("Copy (⌘C)")
+            if preview.text.contains("{{"), SnippetTemplate(preview.text) != nil {
+                Button { Task { await model.fillTemplate(preview.itemID) } } label: { Label("Fill In", systemImage: "text.badge.plus") }
+                    .kopiTooltip("Fill in the blanks and copy")
+            }
+            Button { Task { await model.beginEditing(preview.itemID) } } label: { Label("Edit", systemImage: "pencil") }
+                .kopiTooltip("Edit (⌘E)")
+            if let summary, !summary.isCollection {
+                Button { Task { await model.togglePin(summary.id) } } label: {
+                    Label(summary.isPinned ? "Unpin" : "Pin", systemImage: summary.isPinned ? "pin.slash" : "pin")
+                }.kopiTooltip(summary.isPinned ? "Unpin (⌘P)" : "Pin (⌘P)")
+            }
+        }
+        .fixedSize()
     }
 
 }

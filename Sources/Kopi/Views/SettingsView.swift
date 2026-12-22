@@ -14,7 +14,7 @@ struct SettingsView: View {
     private enum Field: Hashable { case bundleID }
 
     enum SettingsTab: String, CaseIterable, Identifiable {
-        case opening = "Opening", history = "History", privacy = "Privacy", notes = "Notes", shortcuts = "Shortcuts"
+        case opening = "Opening", history = "History", privacy = "Privacy", notes = "Notes", shortcuts = "Shortcuts", about = "About"
         var id: String { rawValue }
         var symbol: String {
             switch self {
@@ -23,6 +23,7 @@ struct SettingsView: View {
             case .privacy: "hand.raised"
             case .notes: "apple.logo"
             case .shortcuts: "keyboard"
+            case .about: "stethoscope"
             }
         }
     }
@@ -40,11 +41,12 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     switch tab {
-                    case .opening: radialSection; openingSection; appearanceSection
+                    case .opening: openingSection; pastingSection; radialSection; appearanceSection
                     case .history: historySection
                     case .privacy: privacySection; captureSection
                     case .notes: NotesSettingsSection(notes: model.notes)
                     case .shortcuts: shortcutSection; shortcutReference
+                    case .about: DiagnosticsSection(model: model)
                     }
                 }
                 .padding(18)
@@ -63,7 +65,7 @@ struct SettingsView: View {
             Button("Clear History", role: .destructive) { Task { await model.clearHistory() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Unpinned cards and their stored assets are removed. Pinned and collected cards are kept.")
+            Text("Unpinned cards, their files and everything in Recently Deleted are removed for good. Pinned and collected cards are kept.")
         }
         .alert("Reset settings?", isPresented: $model.isConfirmingReset) {
             Button("Reset Settings", role: .destructive) { model.resetSettings() }
@@ -107,20 +109,29 @@ struct SettingsView: View {
 
     private var radialSection: some View {
         SectionBox("Radial clipboard") {
-            Toggle("Enable radial clipboard", isOn: Binding(
-                get: { settings.settings.radialEnabled },
-                set: { enabled in settings.update { $0.radialEnabled = enabled } }
-            ))
-            Picker("Hold shortcut", selection: Binding(
-                get: { settings.settings.radialTrigger },
-                set: { trigger in settings.update { $0.radialTrigger = trigger } }
-            )) {
-                ForEach(RadialTrigger.allCases) { Text($0.title).tag($0) }
+            Toggle("Enable radial clipboard", isOn: binding(\.radialEnabled))
+            Group {
+                Picker("Hold shortcut", selection: binding(\.radialTrigger)) {
+                    ForEach(RadialTrigger.allCases) { Text($0.title).tag($0) }
+                }
+                detail("Hold it, move toward a card and let go. Tap it to keep the wheel open.")
+                row("Size") {
+                    KopiSegments(options: RadialSize.allCases, selection: settings.settings.radialOptions.size, title: \.displayName) { size in
+                        settings.update { $0.radialOptions.size = size }
+                    }
+                }
+                row("Cards on the wheel") {
+                    KopiSegments(options: RadialOptions.segmentCounts, selection: settings.settings.radialOptions.segmentCount, title: { "\($0)" }) { count in
+                        settings.update { $0.radialOptions.segmentCount = count }
+                    }
+                }
+                Advanced {
+                    slider("Move before selecting", value: \.radialOptions.activationDistance, in: RadialOptions.activationRange, step: 2)
+                    slider("Cancel zone in the center", value: \.radialOptions.cancelRadius, in: RadialOptions.cancelRange, step: 4)
+                    detail("P shows pinned cards, C the collection, R recent ones. Use ← → or scroll for older cards, 1–8 to select and Return to confirm.")
+                }
+                Button("Try It") { model.showRadial() }.buttonStyle(KopiActionButtonStyle())
             }.disabled(!settings.settings.radialEnabled)
-            detail("Hold \(settings.settings.radialTrigger.title) to open at your pointer. Move toward a card and release the key to copy, or tap the shortcut to keep the wheel open and click a card. Return to the center or press Esc to cancel.")
-            detail("Recent clips only. Scroll or use ← → for older clips. Use ↑ ↓, Tab, or 1–8 to select, and Return to confirm. Images include previews.")
-            Button("Open radial clipboard") { model.showRadial() }
-                .disabled(!settings.settings.radialEnabled)
         }
     }
 
@@ -130,49 +141,60 @@ struct SettingsView: View {
                 get: { settings.settings.hoverReveal.isEnabled },
                 set: { model.setHoverReveal(HoverReveal(isEnabled: $0, delay: settings.settings.hoverReveal.delay)) }
             ))
-            detail("Rest the pointer on the notch, or the top-center edge of any display, to open Kopi.")
             HStack(spacing: 12) {
-                Text("Wait before opening").frame(width: 135, alignment: .leading)
+                Text("Wait before opening").frame(width: 150, alignment: .leading)
                 Slider(value: Binding(
                     get: { settings.settings.hoverReveal.delay },
                     set: { model.setHoverReveal(HoverReveal(isEnabled: settings.settings.hoverReveal.isEnabled, delay: $0)) }
-                ), in: HoverReveal.delayRange, step: 0.05)
+                ), in: HoverReveal.delayRange)
                 .accessibilityLabel("Wait before opening")
                 Text(String(format: "%.2f s", settings.settings.hoverReveal.delay))
-                    .monospacedDigit().foregroundStyle(.secondary).frame(width: 52)
+                    .monospacedDigit().foregroundStyle(KopiTheme.secondaryText).frame(width: 52, alignment: .trailing)
             }
             .disabled(!settings.settings.hoverReveal.isEnabled)
-            Divider().padding(.vertical, 3)
-            Picker("Animation speed", selection: Binding(
-                get: { settings.settings.animationSpeed }, set: { model.setAnimationSpeed($0) }
-            )) {
-                ForEach(AnimationSpeed.allCases) { Text($0.displayName).tag($0) }
-            }.pickerStyle(.segmented)
-            detail("Applies to the panel and Settings. Reduce Motion in macOS takes priority.")
             Toggle("Close when clicking outside the panel", isOn: Binding(
                 get: { settings.settings.dismissesOnOutsideClick }, set: { model.setDismissesOnOutsideClick($0) }
             ))
         }
     }
 
+    private var pastingSection: some View {
+        SectionBox("Choosing a card") {
+            Toggle("Paste it into the app in front", isOn: Binding(
+                get: { settings.settings.pastesDirectly }, set: { model.setPastesDirectly($0) }
+            ))
+            detail("Return, a click, ⌘1–9 and the radial wheel then paste right away. ⌘C only copies.")
+            if settings.settings.pastesDirectly || model.needsPastePermission {
+                HStack(spacing: 8) {
+                    Image(systemName: model.canPaste ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(model.canPaste ? KopiTheme.accent : Color.orange)
+                    Text(model.canPaste ? "macOS allows Kopi to paste." : "macOS has to allow this under Privacy & Security → Accessibility. Until then cards are copied.")
+                        .foregroundStyle(KopiTheme.secondaryText).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if !model.canPaste { Button("Open System Settings") { model.askForPastePermission() }.buttonStyle(KopiActionButtonStyle()) }
+                }
+            }
+        }
+    }
+
     private var appearanceSection: some View {
         SectionBox("Appearance") {
-            Picker("Appearance", selection: Binding(
-                get: { settings.settings.appearance }, set: { model.setAppearance($0) }
-            )) {
-                ForEach(AppearancePreference.allCases) { Text($0.displayName).tag($0) }
-            }.pickerStyle(.segmented)
-            Toggle("3D effects", isOn: Binding(
-                get: { settings.settings.usesDepthEffects }, set: { model.setDepthEffects($0) }
-            ))
-            .disabled(reduceMotion)
-            detail(reduceMotion
-                   ? "Off because Reduce Motion is on in macOS System Settings."
-                   : "Cards lean toward the pointer, and the panel, tabs and previews move in depth.")
+            row("Appearance") {
+                KopiSegments(options: AppearancePreference.allCases, selection: settings.settings.appearance, title: \.displayName) { model.setAppearance($0) }
+            }
             Toggle("Compact cards", isOn: Binding(
                 get: { settings.settings.usesCompactCards }, set: { model.setCompactCards($0) }
             ))
-            detail("Smaller cards fit more items in every tab. Previews stay full size.")
+            Advanced {
+                row("Animation speed") {
+                    KopiSegments(options: AnimationSpeed.allCases, selection: settings.settings.animationSpeed, title: \.displayName) { model.setAnimationSpeed($0) }
+                }
+                Toggle("3D effects", isOn: Binding(
+                    get: { settings.settings.usesDepthEffects }, set: { model.setDepthEffects($0) }
+                ))
+                .disabled(reduceMotion)
+                if reduceMotion { detail("Off because Reduce Motion is on in macOS.") }
+            }
         }
     }
 
@@ -182,33 +204,73 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     statistic("Cards", value: "\(statistics.itemCount)", symbol: "square.stack")
                     statistic("Pinned", value: "\(statistics.pinnedCount)", symbol: "pin.fill")
-                    statistic("Stored assets", value: ByteCountFormatter.string(fromByteCount: Int64(statistics.assetByteCount), countStyle: .file), symbol: "internaldrive")
+                    statistic("Stored", value: ByteCountFormatter.string(fromByteCount: Int64(statistics.storedByteCount), countStyle: .file), symbol: "internaldrive")
                 }
             }
-            SectionBox("Clipboard history") {
-                Picker("Keep history for", selection: Binding(
-                    get: { model.retention }, set: { value in Task { await model.setRetention(value) } }
-                )) {
-                    ForEach(HistoryRetention.allCases) { Text($0.displayName).tag($0) }
-                }.pickerStyle(.segmented)
-                detail("Current session clears on quit. Forever keeps cards until you delete them. Pinned and collected cards always stay.")
-                Divider().padding(.vertical, 3)
+            SectionBox("Keep") {
+                Text("History").fontWeight(.medium)
+                KopiSegments(options: HistoryRetention.allCases, selection: model.retention, title: \.displayName) { value in Task { await model.setRetention(value) } }
+                detail("Pinned and collected cards always stay.")
+                Text("Deleted cards").fontWeight(.medium).padding(.top, 4)
+                KopiSegments(options: DeletedCardRetention.allCases, selection: settings.settings.deletedCardRetention, title: \.displayName) { model.setDeletedCardRetention($0) }
+                detail("Bring them back with the trash button in Kopi.")
+                Advanced {
+                    Text("Storage limit").fontWeight(.medium)
+                    KopiSegments(options: StorageLimit.allCases, selection: settings.settings.storageLimit, title: \.displayName) { model.setStorageLimit($0) }
+                    detail("The oldest cards make way first.")
+                }
+            }
+            SectionBox("Saving copies") {
                 Toggle("Pause saving copies", isOn: Binding(
                     get: { settings.settings.isCapturePaused }, set: { model.setCapturePaused($0) }
                 ))
-                detail("Stops automatic capture. Anything copied while paused is never saved, even after you resume. Your saved cards, manual additions, and copy actions remain available.")
-                Divider().padding(.vertical, 3)
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Clear clipboard history").fontWeight(.medium)
-                        detail("Pinned and collected cards are kept.")
+                if settings.settings.isCapturePaused {
+                    detail(settings.settings.capturePausedUntil.map { "Saving resumes at \($0.formatted(date: .omitted, time: .shortened))." }
+                           ?? "Nothing you copy is saved until you resume.")
+                } else {
+                    HStack(spacing: 8) {
+                        Text("Pause for").foregroundStyle(KopiTheme.secondaryText)
+                        ForEach([5, 15, 60], id: \.self) { minutes in
+                            Button(minutes == 60 ? "1 hour" : "\(minutes) min") { model.pauseCapture(minutes: minutes) }.buttonStyle(KopiActionButtonStyle())
+                        }
                     }
+                }
+                Toggle("Search the text in images", isOn: Binding(
+                    get: { settings.settings.searchesImageText }, set: { model.setSearchesImageText($0) }
+                ))
+                detail("Kopi reads copied images on this Mac, so you can find a screenshot by what it says.")
+            }
+            SectionBox("Clear history") {
+                HStack {
+                    detail("Removes every card that is not pinned or collected, and all deleted ones, for good.")
                     Spacer()
                     if model.isClearingHistory { ProgressView().controlSize(.small) }
                     Button("Clear…") { model.isConfirmingClear = true }.disabled(model.isClearingHistory)
                         .buttonStyle(KopiActionButtonStyle())
                 }
             }
+        }
+    }
+
+    private func binding<Value>(_ key: WritableKeyPath<KopiSettings, Value>) -> Binding<Value> {
+        Binding(get: { settings.settings[keyPath: key] }, set: { value in settings.update { $0[keyPath: key] = value } })
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(title).frame(width: 150, alignment: .leading)
+            content()
+        }
+    }
+
+    private func slider(_ title: String, value: WritableKeyPath<KopiSettings, Double>, in range: ClosedRange<Double>, step: Double) -> some View {
+        HStack(spacing: 12) {
+            Text(title).frame(width: 150, alignment: .leading)
+            Slider(value: Binding(get: { settings.settings[keyPath: value] },
+                                  set: { new in settings.update { $0[keyPath: value] = (new / step).rounded() * step } }), in: range)
+                .accessibilityLabel(title)
+            Text("\(Int(settings.settings[keyPath: value])) pt")
+                .monospacedDigit().foregroundStyle(KopiTheme.secondaryText).frame(width: 52, alignment: .trailing)
         }
     }
 
@@ -231,17 +293,17 @@ struct SettingsView: View {
                 get: { settings.settings.skipsConfidentialCopies },
                 set: { model.setSkipsConfidentialCopies($0) }
             ))
-            detail("Password managers and some other apps mark what they copy as confidential. Kopi does not read or save those copies.")
+            detail("Password managers mark what they copy as confidential. Kopi leaves such copies alone, also when you paste into the collection.")
             Divider()
             Toggle("Import the current clipboard when Kopi starts", isOn: Binding(
                 get: { settings.settings.capturesClipboardOnLaunch },
                 set: { model.setCapturesClipboardOnLaunch($0) }
             ))
-            detail("Off by default. Applies on the next launch. Content copied before launch has an unknown source, so app exclusions cannot be applied to it.")
+            detail("Kopi cannot tell which app such a copy came from, so excluded apps are not recognised.")
             Divider()
             Label("Clipboard history is stored locally", systemImage: "internaldrive").kopiTooltip("Stored on this Mac")
             Label("Passwords are encrypted and require macOS authentication to view", systemImage: "lock.shield").kopiTooltip("Encrypted password vault")
-            detail("Apple Notes connects only when you choose to connect it. Disconnecting removes its cached cards from Kopi and leaves your original notes intact.")
+            Label("Text in images is read on this Mac and never sent anywhere", systemImage: "text.viewfinder").kopiTooltip("On-device text recognition")
         }
     }
 
@@ -290,24 +352,37 @@ struct SettingsView: View {
                 Toggle("Enabled", isOn: Binding(get: { settings.settings.isHotkeyEnabled }, set: { model.setHotkeyEnabled($0) }))
                 Spacer()
             }
-            detail("Press the shortcut once to open Kopi and again to close it. Click the shortcut to record a new one.")
+            detail("Click the shortcut to record a new one.")
+            Divider()
+            HStack(spacing: 16) {
+                ShortcutRecorderView(hotkey: settings.settings.pasteQueueHotkey,
+                    isRecording: Binding(get: { model.isRecordingQueueShortcut }, set: { model.setRecordingQueueShortcut($0) }),
+                    onChange: { model.setPasteQueueHotkey($0) })
+                    .frame(width: 190, height: 28)
+                Text("Paste the next card of the paste queue")
+                Spacer()
+            }
+            detail("Line cards up with ⌘L, or choose Collect Copies in the menu bar. The shortcut is only taken while cards are waiting.")
         }
     }
 
     private var shortcutReference: some View {
         SectionBox("In Kopi") {
             shortcut("Select a card", "← → ↑ ↓")
-            shortcut("Copy selected card", "↩ or ⌘C")
+            shortcut("Select several", "⇧ with arrows, ⌘-click, ⌘A")
+            shortcut(settings.settings.pastesDirectly ? "Paste selected card" : "Copy selected card", settings.settings.pastesDirectly ? "↩" : "↩ or ⌘C")
             shortcut("Copy without formatting", "⇧⌘C")
             shortcut("Preview selected card", "Space")
             shortcut("Edit selected card", "⌘E")
             shortcut("Pin selected clipboard card", "⌘P")
             shortcut("Copy a numbered card", "⌘1–9")
             shortcut("Open selected link or file", "⌘O")
+            shortcut("Add to the paste queue", "⌘L")
             shortcut("Delete selected card", "⌘⌫")
             shortcut("Undo a deletion", "⌘Z")
             shortcut("Close preview or panel", "Esc")
-            detail("While editing, shortcuts stay with the editor. Unsaved changes are protected before leaving.")
+            Divider()
+            detail("Narrow a search with \(SearchSyntax.examples.joined(separator: ", ")).")
         }
     }
 
@@ -341,7 +416,56 @@ struct SettingsView: View {
     }
 
     private func detail(_ text: String) -> some View {
-        Text(text).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.system(size: 12)).foregroundStyle(KopiTheme.secondaryText).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Preferences few people change, folded away.
+private struct Advanced<Content: View>: View {
+    @ViewBuilder let content: Content
+    @StateObject private var isOpen = PanelState(false)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { isOpen.set(!isOpen.value, animation: reduceMotion ? nil : KopiMotion.indicator) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(isOpen.value ? 90 : 0))
+                    Text("Advanced").fontWeight(.medium)
+                }
+                .foregroundStyle(KopiTheme.secondaryText)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(KopiPressStyle())
+            .accessibilityLabel(isOpen.value ? "Hide advanced options" : "Show advanced options")
+            if isOpen.value { content }
+        }
+    }
+}
+
+/// Facts about this installation, for a bug report. Nothing in it says what was copied.
+private struct DiagnosticsSection: View {
+    @ObservedObject var model: SettingsViewModel
+
+    var body: some View {
+        SectionBox("Diagnostics") {
+            ForEach(model.diagnostics) { fact in
+                HStack(alignment: .firstTextBaseline) {
+                    Text(fact.name).foregroundStyle(KopiTheme.secondaryText)
+                    Spacer(minLength: 12)
+                    Text(fact.value).monospacedDigit().multilineTextAlignment(.trailing).textSelection(.enabled)
+                }
+            }
+            HStack {
+                Text("Never includes anything you copied, nor the names of apps, files or notes.")
+                    .foregroundStyle(KopiTheme.secondaryText).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Copy Report") { Task { await model.copyDiagnostics() } }.buttonStyle(KopiActionButtonStyle())
+            }
+        }
+        .task { await model.loadDiagnostics() }
     }
 }
 
@@ -396,6 +520,30 @@ private struct NotesSettingsSection: View {
                     .kopiTooltip("Automatic Notes sync")
                     .foregroundStyle(.secondary)
             }
+        }
+        if notes.state.isConnected, !notes.folders.isEmpty { folders }
+    }
+
+    /// Which folders are read. What is left out is neither shown nor searched.
+    private var folders: some View {
+        SectionBox("Included folders") {
+            ForEach(notes.accounts) { account in
+                let folders = notes.folders.filter { $0.accountID == account.id }
+                if !folders.isEmpty {
+                    if notes.accounts.count > 1 { Text(account.name).fontWeight(.medium).foregroundStyle(KopiTheme.secondaryText) }
+                    ForEach(folders) { folder in
+                        Toggle(isOn: Binding(get: { notes.isIncluded(folder) }, set: { notes.setIncluded($0, for: folder) })) {
+                            HStack {
+                                Text(folder.name).lineLimit(1)
+                                Spacer()
+                                if let count = folder.noteCount { Text("\(count)").monospacedDigit().foregroundStyle(KopiTheme.secondaryText) }
+                            }
+                        }
+                        .disabled(notes.isChangingConnection)
+                    }
+                }
+            }
+            Text("New folders are included until you leave one out.").foregroundStyle(KopiTheme.secondaryText)
         }
     }
 }

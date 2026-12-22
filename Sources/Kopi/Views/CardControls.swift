@@ -108,10 +108,10 @@ struct CardMark: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 8.5, weight: .semibold))
-            Text(title).font(.system(size: 9.5, weight: .semibold))
+            Image(systemName: symbol).font(.system(size: 9, weight: .semibold))
+            Text(title).font(.system(size: 10, weight: .semibold)).lineLimit(1)
         }
-        .foregroundStyle(isOverPicture ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+        .foregroundStyle(isOverPicture ? Color.primary : KopiTheme.secondaryText)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
         .background {

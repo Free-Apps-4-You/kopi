@@ -15,6 +15,14 @@ struct SectionChips: View {
     var body: some View {
         HStack(spacing: 4) {
             ForEach(PanelSection.allCases) { section in
+                if section == Self.firstDestination {
+                    // What follows are places of their own, not kinds of cards.
+                    Rectangle()
+                        .fill(KopiTheme.border(contrast: contrast))
+                        .frame(width: 1, height: 18)
+                        .padding(.horizontal, 6)
+                        .accessibilityHidden(true)
+                }
                 Button {
                     onSelect(section)
                 } label: {
@@ -33,6 +41,8 @@ struct SectionChips: View {
         .animation(KopiMotion.animation(KopiMotion.hover, reduceMotion: reduceMotion), value: hoveredChip.value)
     }
 
+    private static let firstDestination = PanelSection.allCases.first { !$0.showsClipboardCards }
+
     private func label(_ section: PanelSection) -> some View {
         HStack(spacing: 6) {
             if section == .notes || section == .passwords {
@@ -44,7 +54,7 @@ struct SectionChips: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5.5)
-        .foregroundStyle(selection == section ? KopiTheme.accent : Color.secondary)
+        .foregroundStyle(selection == section ? KopiTheme.accent : KopiTheme.secondaryText)
         .background {
             if selection == section {
                 RoundedRectangle(cornerRadius: KopiTheme.controlCornerRadius, style: .continuous)
@@ -126,7 +136,7 @@ struct SourceChips: View {
             .font(.system(size: 11, weight: selection == source ? .semibold : .medium))
             .padding(.horizontal, 10)
             .padding(.vertical, 3.5)
-            .foregroundStyle(selection == source ? KopiTheme.accent : Color.secondary)
+            .foregroundStyle(selection == source ? KopiTheme.accent : KopiTheme.secondaryText)
             .background {
                 if selection == source {
                     Capsule()
@@ -228,13 +238,13 @@ struct QuickPasteBadge: View {
 
     var body: some View {
         Text("⌘\(position)")
-            .font(.system(size: 9, weight: .medium, design: .monospaced))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(KopiTheme.secondaryText)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(KopiTheme.chipSurface))
             .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(KopiTheme.border(contrast: contrast), lineWidth: 0.5))
-            .opacity(isProminent ? 1 : 0.65)
+            .opacity(isProminent ? 1 : 0.8)
             .kopiTooltip("Copy item \(position) with ⌘\(position)")
             .accessibilityHidden(true)
     }
@@ -270,9 +280,9 @@ struct StatePanel: View {
                     .font(.system(size: 13, weight: .semibold))
                 if let message {
                     Text(message)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
                         .lineSpacing(3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KopiTheme.secondaryText)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
                         .fixedSize(horizontal: false, vertical: true)
@@ -316,6 +326,8 @@ struct PanelSearchField: View {
     let prompt: String
     /// Bumped by the view model when the panel opens, which claims the keyboard.
     var focusRequest: Int = 0
+    /// How many cards the search found, once it was answered.
+    var resultCount: Int?
     @StateObject private var focusedState = PanelState(false)
     private var isFocused: Bool { focusedState.value }
     @Environment(\.colorSchemeContrast) private var contrast
@@ -330,6 +342,14 @@ struct PanelSearchField: View {
                 focusedState.value = $0
             }
             .frame(height: 18)
+            if !text.isEmpty, let resultCount {
+                Text(resultCount == 1 ? "1 result" : "\(resultCount.formatted()) results")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(KopiTheme.secondaryText)
+                    .fixedSize()
+                    .accessibilityLabel("\(resultCount) results")
+            }
             if !text.isEmpty {
                 Button {
                     text = ""
@@ -420,6 +440,7 @@ struct PanelStatusBar: View {
     let hints: PanelHints
     let status: PanelViewModel.StatusMessage?
     let captureState: ClipboardCaptureState
+    var queue: PasteQueueModel?
     var onUndo: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -427,6 +448,7 @@ struct PanelStatusBar: View {
         HStack(spacing: 10) {
             captureIndicator
             Spacer(minLength: 8)
+            if let queue { PasteQueueBadge(model: queue) }
             if let status {
                 statusLabel(status)
                     .layoutPriority(1)
@@ -445,13 +467,13 @@ struct PanelStatusBar: View {
                 .font(.system(size: 9, weight: .semibold))
                 .accessibilityHidden(true)
             Text(status.text)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
                 .kopiTooltip(status.text)
             if status.offersUndo {
                 Button("Undo", action: onUndo)
                     .buttonStyle(KopiPressStyle())
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .underline()
                     .kopiTooltip("Bring the card back (⌘Z)")
             }
@@ -468,17 +490,17 @@ struct PanelStatusBar: View {
                 .foregroundStyle(.orange)
         } else if case .paused(let reason) = captureState {
             Label(reason.displayName, systemImage: "pause.circle")
-                .kopiTooltip(reason == .captureDisabled ? "Resume saving copies in Settings → History" : "Capture paused during sleep")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
+                .kopiTooltip(reason == .captureDisabled ? "Resume saving copies from the menu bar or in Settings → History" : "Capture paused during sleep")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(KopiTheme.secondaryText)
         } else {
             switch hints {
             case .keys(let keys):
                 KeyHintBar(hints: keys).equatable()
             case .note(let text):
                 Text(text)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(KopiTheme.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .kopiTooltip(text)

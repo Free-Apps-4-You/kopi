@@ -25,7 +25,7 @@ struct RichTextPreviewView: NSViewRepresentable {
         view.ignoresPointer = !selectable
         guard view.document != document else { return }
         view.document = document
-        view.textStorage?.setAttributedString(RichTextCoding.displayString(from: document))
+        view.textStorage?.setAttributedString(RichTextCoding.displayString(from: document, dropsPageBackground: true))
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: PreviewTextView, context: Context) -> CGSize? {

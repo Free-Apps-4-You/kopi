@@ -7,16 +7,48 @@ import KopiCore
 enum RichTextCoding {
     /// Rich text as stored in the database.
     static func document(fromRTF data: Data) -> RichTextDocument? {
-        guard let attributed = try? NSAttributedString(
-            data: data,
-            options: [.documentType: NSAttributedString.DocumentType.rtf],
-            documentAttributes: nil
-        ) else { return nil }
+        guard let attributed = attributedString(fromRTF: data) else { return nil }
         // The stored bytes are the most faithful form there is, so they are kept rather
         // than encoded again; see ``completed(_:)`` for the HTML an edit needs.
         var document = document(from: attributed, preservesEncodings: false)
         document.preservedRTF = data
         return document
+    }
+
+    private static func attributedString(fromRTF data: Data) -> NSAttributedString? {
+        (try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil))
+            .map(withListMarkers)
+    }
+
+    /// Writes the bullets and numbers of lists into the text, where they used to be.
+    ///
+    /// Newer versions of macOS leave them out when reading RTF and expect the text view to draw
+    /// them, which only happens in a view of the newer text system. Without this, copied lists
+    /// lost their markers in previews and in the editor. The markers are not doubled on the way
+    /// out: macOS recognises them when it writes RTF or HTML.
+    static func withListMarkers(_ attributed: NSAttributedString) -> NSAttributedString {
+        let full = NSRange(location: 0, length: attributed.length)
+        var insertions: [(location: Int, marker: String)] = []
+        let string = attributed.string as NSString
+        attributed.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
+            guard let list = (value as? NSParagraphStyle)?.textLists.last else { return }
+            var location = range.location
+            while location < NSMaxRange(range) {
+                let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
+                if paragraph.location >= range.location, string.character(at: paragraph.location) != 0x09 {
+                    let number = attributed.itemNumber(in: list, at: paragraph.location)
+                    insertions.append((paragraph.location, "\t\(list.marker(forItemNumber: max(1, number)))\t"))
+                }
+                location = max(NSMaxRange(paragraph), location + 1)
+            }
+        }
+        guard !insertions.isEmpty else { return attributed }
+        let result = NSMutableAttributedString(attributedString: attributed)
+        for insertion in insertions.reversed() {
+            result.insert(NSAttributedString(string: insertion.marker, attributes: attributed.attributes(at: insertion.location, effectiveRange: nil)),
+                          at: insertion.location)
+        }
+        return result
     }
 
     /// HTML as stored in the database. HTML conversion belongs to the main thread.
@@ -49,7 +81,7 @@ enum RichTextCoding {
     /// Adds the HTML form to a document that only carries RTF, before it is stored.
     static func completed(_ document: RichTextDocument) -> RichTextDocument {
         guard document.preservedHTML == nil, let data = document.preservedRTF,
-              let attributed = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
+              let attributed = attributedString(fromRTF: data)
         else { return document }
         var completed = document
         completed.preservedHTML = html(of: attributed)
@@ -129,10 +161,7 @@ enum RichTextCoding {
 
     /// Attributed string the editor edits and the preview draws.
     static func attributedString(from document: RichTextDocument) -> NSAttributedString {
-        if let data = document.preservedRTF,
-           let attributed = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) {
-            return attributed
-        }
+        if let data = document.preservedRTF, let attributed = attributedString(fromRTF: data) { return attributed }
         let result = NSMutableAttributedString()
         for run in document.runs {
             var attributes: [NSAttributedString.Key: Any] = [
@@ -153,19 +182,56 @@ enum RichTextCoding {
 
     /// Adapt ordinary document black to the system appearance, keeping explicit
     /// colored backgrounds and their contrasting foregrounds intact.
-    static func displayString(from document: RichTextDocument) -> NSAttributedString {
+    ///
+    /// - Parameter dropsPageBackground: Browsers copy the white, or black, of the page along with
+    ///   the text, which then stood on its card in a white box. Where the text is only shown
+    ///   that is left out. The copy itself keeps it, and so does the editor, which saves what it
+    ///   holds.
+    static func displayString(from document: RichTextDocument, dropsPageBackground: Bool = false) -> NSAttributedString {
         let text = NSMutableAttributedString(attributedString: attributedString(from: document))
         text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, span, _ in
             let foreground = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.deviceRGB)
             let style = attributes[.paragraphStyle] as? NSParagraphStyle
-            let background = attributes[.backgroundColor] as? NSColor
+            var background = attributes[.backgroundColor] as? NSColor
             let blockBackground = style?.textBlocks.compactMap(\.backgroundColor).first
+            if dropsPageBackground, blockBackground == nil, let color = background, isPageColor(color) {
+                text.removeAttribute(.backgroundColor, range: span)
+                background = nil
+                // Chosen for that background, and possibly invisible without it. Greys follow
+                // the appearance, and so does anything very dark or very light.
+                if let foreground {
+                    let parts = [foreground.redComponent, foreground.greenComponent, foreground.blueComponent]
+                    let isGrey = (parts.max() ?? 0) - (parts.min() ?? 0) < 0.2
+                    if !(0.12...0.75).contains(luminance(foreground)) {
+                        text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
+                        return
+                    }
+                    if isGrey {
+                        text.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: span)
+                        return
+                    }
+                }
+            }
             if background == nil, blockBackground == nil,
                foreground == nil || foreground.map({ $0.redComponent < 0.1 && $0.greenComponent < 0.1 && $0.blueComponent < 0.1 }) == true {
                 text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
             }
         }
         return text
+    }
+
+    /// White, black and the greys next to them, as pages use them. A marker pen is colourful.
+    private static func isPageColor(_ color: NSColor) -> Bool {
+        guard let color = color.usingColorSpace(.deviceRGB) else { return false }
+        let parts = [color.redComponent, color.greenComponent, color.blueComponent]
+        guard color.alphaComponent > 0.01, let low = parts.min(), let high = parts.max() else { return true }
+        return high - low < 0.09 && (low > 0.9 || high < 0.2)
+    }
+
+    /// How bright a colour looks, from 0 to 1.
+    private static func luminance(_ color: NSColor) -> CGFloat {
+        func linear(_ part: CGFloat) -> CGFloat { part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4) }
+        return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent) + 0.0722 * linear(color.blueComponent)
     }
 
     /// Bold and italic are applied to the system font, so edited text keeps the

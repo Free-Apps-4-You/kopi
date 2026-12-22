@@ -160,13 +160,17 @@ public actor HistoryStore {
         return result.0
     }
 
-    /// Removes every unpinned item. Pinned and collected cards are always kept.
+    /// Removes every unpinned item, and what was deleted before. Pinned and collected cards
+    /// are always kept.
     @discardableResult
     public func clearHistory(now: Date = Date()) async throws -> HistoryCleanupReport {
         let result = try await pool.write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
             let retention = try Self.retentionValue(db)
             let expired = try Self.itemIDs(db, where: "is_pinned = 0 AND is_collection = 0")
-            let garbage = try Self.deleteItems(db, itemIDs: expired)
+            // Whoever clears the history does not expect to find it in Recently Deleted.
+            try Self.emptyTrash(db)
+            var garbage = try Self.deleteItems(db, itemIDs: expired)
+            if expired.isEmpty { garbage = try Self.collectUnreferencedAssets(db) }
             let report = HistoryCleanupReport(
                 trigger: .clearHistory,
                 retention: retention,
@@ -270,7 +274,8 @@ public actor HistoryStore {
                 text: text,
                 url: url,
                 label: label,
-                fileNames: fileNames
+                fileNames: fileNames,
+                recognizedText: try String.fetchOne(db, sql: "SELECT recognized_text FROM clip_item WHERE id = ?", arguments: [itemID.rawValue])
             )
             let folded = ClipboardSearchText.folded(searchText)
             let fingerprint = ContentFingerprint.make(
@@ -498,7 +503,7 @@ public actor HistoryStore {
             } else {
                 try db.execute(
                     sql: """
-                    UPDATE clip_item SET is_collection = 0, session_id = COALESCE(?, session_id),
+                    UPDATE clip_item SET is_collection = 0, folder_id = NULL, session_id = COALESCE(?, session_id),
                         last_copied_at = ?, updated_at = ? WHERE id = ?
                     """,
                     arguments: [try Self.currentSessionID(db)?.rawValue, now.timeIntervalSinceReferenceDate,
@@ -550,9 +555,7 @@ public actor HistoryStore {
     public func sourceApplications() async throws -> [SourceAppInfo] {
         try await pool.read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT source_app_bundle_id AS identifier, MAX(source_app_name) AS name
-                FROM clip_item WHERE source_app_bundle_id IS NOT NULL AND source_app_bundle_id != ''
-                GROUP BY source_app_bundle_id
+                SELECT bundle_id AS identifier, MAX(name) AS name FROM clip_item_source GROUP BY bundle_id
                 """)
             var apps: [String: SourceAppInfo] = [:]
             for row in rows {
@@ -580,23 +583,25 @@ public actor HistoryStore {
     }
 
     public func statistics() async throws -> HistoryStatistics {
-        let counts = try await pool.read { db -> (Int, Int, Int, Int, SessionID, HistoryRetention) in
+        try await pool.read { db in
             let itemCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_item") ?? 0
             let pinnedCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_item WHERE is_pinned = 1") ?? 0
             let assetCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_asset") ?? 0
             let assetBytes = try Int.fetchOne(db, sql: "SELECT COALESCE(SUM(byte_count), 0) FROM clip_asset") ?? 0
             let sessionID = try Self.currentSessionID(db) ?? SessionID()
             let retention = try Self.retentionValue(db)
-            return (itemCount, pinnedCount, assetCount, assetBytes, sessionID, retention)
+            return HistoryStatistics(
+                itemCount: itemCount,
+                pinnedCount: pinnedCount,
+                collectedCount: try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_item WHERE is_collection = 1") ?? 0,
+                deletedCount: try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_trash") ?? 0,
+                assetCount: assetCount,
+                assetByteCount: assetBytes,
+                storedByteCount: try Self.storedByteCount(db),
+                sessionID: sessionID,
+                retention: retention
+            )
         }
-        return HistoryStatistics(
-            itemCount: counts.0,
-            pinnedCount: counts.1,
-            assetCount: counts.2,
-            assetByteCount: counts.3,
-            sessionID: counts.4,
-            retention: counts.5
-        )
     }
 
     // MARK: - Assets
@@ -680,7 +685,7 @@ public actor HistoryStore {
         return detached.count
     }
 
-    private func removeAssetFiles(_ garbage: AssetGarbageCollection) async {
+    func removeAssetFiles(_ garbage: AssetGarbageCollection) async {
         await removeOrphanedFiles(garbage.relativePaths, assetIDs: garbage.assetIDs)
     }
 

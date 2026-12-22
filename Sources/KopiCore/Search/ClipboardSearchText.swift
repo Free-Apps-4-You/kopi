@@ -49,8 +49,9 @@ public enum ClipboardSearchText {
         folded(query)
     }
 
-    /// Text indexed for an item: content, URL, user label and file names.
-    public static func searchText(text: String?, url: URL?, label: String?, fileNames: [String]) -> String {
+    /// Text indexed for an item: content, URL, user label, file names and what was read in an
+    /// image.
+    public static func searchText(text: String?, url: URL?, label: String?, fileNames: [String], recognizedText: String? = nil) -> String {
         var components: [String] = []
         if let text {
             // Cut first, so a very large copy is never scanned or duplicated in full.
@@ -68,6 +69,9 @@ public enum ClipboardSearchText {
         }
         if !fileNames.isEmpty {
             components.append(fileNames.joined(separator: "\n"))
+        }
+        if let recognizedText, !recognizedText.isEmpty {
+            components.append(recognizedText)
         }
         return components.joined(separator: "\n")
     }

@@ -13,7 +13,7 @@ struct ClipItemSummaryRow: FetchableRecord {
     static let aliasedSummaryColumns = "i.row_id, i.id, i.kind, i.label, i.excerpt, i.primary_url, "
         + "i.file_names_json, i.source_app_bundle_id, i.source_app_name, i.source_app_process_id, "
         + "i.fingerprint, i.is_pinned, i.pinned_at, i.is_edited, i.is_collection, "
-        + "i.created_at, i.last_copied_at, i.updated_at"
+        + "i.created_at, i.last_copied_at, i.updated_at, i.folder_id"
 
     static let summarySelect = "SELECT \(aliasedSummaryColumns) FROM clip_item i"
 
@@ -35,6 +35,7 @@ struct ClipItemSummaryRow: FetchableRecord {
     var createdAt: Double
     var lastCopiedAt: Double
     var updatedAt: Double
+    var folderID: String?
 
     init(row: Row) {
         rowID = row["row_id"]
@@ -55,6 +56,7 @@ struct ClipItemSummaryRow: FetchableRecord {
         createdAt = row["created_at"]
         lastCopiedAt = row["last_copied_at"]
         updatedAt = row["updated_at"]
+        folderID = row["folder_id"]
     }
 
     var fileNames: [String] {
@@ -89,6 +91,7 @@ struct ClipItemSummaryRow: FetchableRecord {
             pinnedAt: pinnedAt.map(Date.init(timeIntervalSinceReferenceDate:)),
             isEdited: isEdited,
             isCollection: isCollection,
+            folderID: folderID.map { ClipFolderID(rawValue: $0) },
             createdAt: Date(timeIntervalSinceReferenceDate: createdAt),
             lastCopiedAt: Date(timeIntervalSinceReferenceDate: lastCopiedAt),
             updatedAt: Date(timeIntervalSinceReferenceDate: updatedAt)

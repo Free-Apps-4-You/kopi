@@ -10,6 +10,8 @@ import KopiCore
 /// weakly, so the hosted view never keeps its own window alive.
 struct PanelCommands: Sendable {
     var copy: @MainActor (ClipboardItemID) -> Void
+    /// What a click means: copying, and pasting too when the user asked for that.
+    var choose: @MainActor (ClipboardItemID) -> Void = { _ in }
     var open: @MainActor (ClipboardItemID) -> Void = { _ in }
     var reveal: @MainActor (ClipboardItemID) -> Void = { _ in }
     var dismiss: @MainActor () -> Void
@@ -23,6 +25,7 @@ final class PanelController: NSObject {
     private let service: ClipboardService
     private let settings: KopiSettingsStore
     private let toast = PanelToastController()
+    var pasteSender = PasteSender()
 
     private var panel: KopiPanel?
     private var placement: PanelPlacement?
@@ -284,15 +287,59 @@ final class PanelController: NSObject {
     // MARK: - Copying
 
     /// ⌘C: copies the card and leaves the panel open.
-    func copy(_ itemID: ClipboardItemID) {
+    func copy(_ itemID: ClipboardItemID) { copy(itemID, thenPaste: false) }
+
+    /// Return, a click and ⌘1–9. With direct pasting switched on, the panel makes way and the
+    /// card is pasted into the application behind it.
+    func choose(_ itemID: ClipboardItemID) { copy(itemID, thenPaste: settings.settings.pastesDirectly) }
+
+    private func copy(_ itemID: ClipboardItemID, thenPaste: Bool) {
         Task { @MainActor in
             do {
-                _ = try await service.copyToPasteboard(itemID)
+                let copy = try await service.copyCard(itemID)
                 model.selectForPaste(itemID)
+                // Half of the files is not what was meant to be pasted.
+                if thenPaste, copy.isComplete {
+                    pasteAfterDismissal()
+                    return
+                }
                 model.markCopied(itemID)
-                model.showStatus("Copied to clipboard")
+                model.showStatus(copy.message, isError: !copy.isComplete)
             } catch {
                 model.report(error: error)
+            }
+        }
+    }
+
+    private func pasteAfterDismissal() {
+        makeWay(for: "pasting") { [weak self] in
+            guard let self else { return }
+            if await !self.pasteSender.paste() {
+                self.toast.show(self.pasteSender.isAllowed() ? "Copied. Press ⌘V to paste"
+                                : "Copied. Press ⌘V, or allow Kopi under System Settings → Privacy & Security → Accessibility",
+                                on: ScreenGeometry.displayUnderPointer())
+            }
+        }
+    }
+
+    /// Runs something that is meant for the application in front. It has the keyboard back once
+    /// the panel is gone, and before that a paste would end up in Kopi itself.
+    func makeWay(for reason: String, _ action: @escaping @MainActor () async -> Void) {
+        guard isVisible || isClosing else {
+            Task { await action() }
+            return
+        }
+        // An unfinished draft is asked about first, and nothing is pasted then.
+        guard !model.hasActiveEditor else {
+            dismiss(reason: reason)
+            return
+        }
+        PanelDiagnostics.event("Closing: \(reason)")
+        performDismiss(restoreFocus: true) { [weak self] in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                guard let self, !self.isVisible else { return }
+                await action()
             }
         }
     }
@@ -350,6 +397,7 @@ final class PanelController: NSObject {
         panel.delegate = self
         let commands = PanelCommands(
             copy: { [weak self] itemID in self?.copy(itemID) },
+            choose: { [weak self] itemID in self?.choose(itemID) },
             open: { [weak self] itemID in self?.open(itemID) },
             reveal: { [weak self] itemID in self?.revealInFinder(itemID) },
             dismiss: { [weak self] in self?.dismiss() },
@@ -523,12 +571,24 @@ final class PanelController: NSObject {
         if event.keyCode == 13, Self.modifiers(from: event.modifierFlags) == [.command] {
             dismiss(); return true
         }
+        if model.hasSheet {
+            // Whatever lies on top closes first; its own fields keep every other key.
+            if event.keyCode == PanelKeyBindings.escapeKeyCode {
+                model.closeSheet()
+                return true
+            }
+            // Those without a field of their own must not let typing through to the search
+            // field behind them.
+            return !model.sheetTakesText && Self.modifiers(from: event.modifierFlags).subtracting(.shift).isEmpty
+        }
         if model.newItemDraft != nil {
             if event.keyCode == PanelKeyBindings.escapeKeyCode { model.cancelNewItem(); return true }
             if event.keyCode == 9, Self.modifiers(from: event.modifierFlags) == [.command] {
                 let types = Set((NSPasteboard.general.types ?? []).map(\.rawValue))
                 let hasImage = ClipboardRepresentationKind.allCases.contains { $0.isImage && types.contains($0.pasteboardType) }
-                if types.contains(ClipboardRepresentationKind.fileURL.pasteboardType) || hasImage || !isEditingText {
+                // The field would simply take a password in; this way it is refused and why.
+                let isConfidential = !types.isDisjoint(with: ConfidentialPasteboardMarker.types)
+                if types.contains(ClipboardRepresentationKind.fileURL.pasteboardType) || hasImage || isConfidential || !isEditingText {
                     Task { await model.pasteIntoNewItem() }
                     return true
                 }
@@ -554,11 +614,17 @@ final class PanelController: NSObject {
             let action = PanelKeyBindings.action(for: PanelKeyEvent(
                 keyCode: event.keyCode, characters: event.charactersIgnoringModifiers ?? "",
                 modifiers: Self.modifiers(from: event.modifierFlags),
-                presentation: .grid,
-                isTextEditing: isEditingText, hasVisibleCard: notes.pasteTarget != nil,
-                visibleCardCount: notes.filteredNotes.count))
+                presentation: notes.preview == nil ? .grid : .preview,
+                isTextEditing: isEditingText, hasVisibleCard: notes.pasteTarget != nil || !notes.isSettled,
+                visibleCardCount: notes.isSettled ? notes.filteredNotes.count : PanelKeyBindings.digitKeyCodes.count,
+                hasTextSelection: hasSelectedPreviewText))
             switch action {
-            case .copySelection: if let note = notes.pasteTarget { Task { await notes.copyText(of: note) } }
+            case .copySelection:
+                Task {
+                    await notes.settle()
+                    if let note = notes.pasteTarget { await notes.copyText(of: note) }
+                }
+            case .closePreview: notes.closePreview()
             case .togglePreview:
                 if notes.preview != nil { notes.closePreview() }
                 else if let note = notes.pasteTarget { Task { await notes.preparePreview(note) } }
@@ -572,7 +638,11 @@ final class PanelController: NSObject {
                     Task { await notes.openInNotes(note) }
                 }
             case .editSelection: break
-            case .copyVisibleCard(let position): Task { await notes.copyText(of: notes.filteredNotes[position - 1]) }
+            case .copyVisibleCard(let position):
+                Task {
+                    await notes.settle()
+                    if notes.filteredNotes.indices.contains(position - 1) { await notes.copyText(of: notes.filteredNotes[position - 1]) }
+                }
             case .dismiss: dismiss()
             case .cancelEditor: notes.closePreview()
             default: return false
@@ -585,11 +655,15 @@ final class PanelController: NSObject {
             modifiers: Self.modifiers(from: event.modifierFlags),
             presentation: model.presentation,
             isTextEditing: isEditingText,
-            hasVisibleCard: model.hasPasteTarget,
-            visibleCardCount: model.visibleCards.count,
+            // Until a search is answered nobody knows what it will show; ``act`` waits for it.
+            hasVisibleCard: model.hasPasteTarget || !model.isSettled,
+            visibleCardCount: model.isSettled ? model.visibleCards.count : PanelKeyBindings.digitKeyCodes.count,
             isCollectionShown: model.isShowingCollection,
-            canUndoDeletion: model.pendingDeletion != nil
+            canUndoDeletion: model.canUndoDeletion,
+            hasTextSelection: hasSelectedPreviewText,
+            hasMarks: !model.marks.isEmpty
         )
+        if !model.marks.isEmpty, model.preview == nil, handleMarked(PanelKeyBindings.action(for: keyEvent), event) { return true }
         switch PanelKeyBindings.action(for: keyEvent) {
         case .dismiss:
             dismiss()
@@ -598,40 +672,80 @@ final class PanelController: NSObject {
         case .cancelEditor:
             model.cancelEditor()
         case .copySelection:
-            if let itemID = model.pasteTarget { copy(itemID) }
+            let isReturn = event.keyCode != PanelKeyBindings.cKeyCode
+            act { [weak self] in isReturn ? self?.choose($0) : self?.copy($0) }
         case .copySelectionAsPlainText:
-            if let itemID = model.pasteTarget { Task { await model.copyPlainText(itemID) } }
+            act { [model] itemID in Task { await model.copyPlainText(itemID) } }
         case .moveSelection(let direction):
             model.moveSelection(direction)
         case .deleteSelection:
             // Holding the key down must not run through the whole history.
-            if !event.isARepeat, let itemID = model.pasteTarget { Task { await model.delete(itemID) } }
+            if !event.isARepeat { act { [model] itemID in Task { await model.delete(itemID) } } }
         case .undoDeletion:
             Task { await model.undoDeletion() }
         case .openSelection:
-            if let itemID = model.pasteTarget { open(itemID) }
+            act { [weak self] in self?.open($0) }
         case .togglePreview:
-            if let itemID = model.pasteTarget {
-                Task { await model.openPreview(itemID) }
-            }
+            act { [model] itemID in Task { await model.openPreview(itemID) } }
         case .editSelection:
-            if let itemID = model.pasteTarget {
-                Task { await model.beginEditing(itemID) }
-            }
+            act { [model] itemID in Task { await model.beginEditing(itemID) } }
         case .togglePin:
-            if let itemID = model.pasteTarget {
-                Task { await model.togglePin(itemID) }
-            }
+            act { [model] itemID in Task { await model.togglePin(itemID) } }
         case .copyVisibleCard(let position):
-            if model.visibleCards.indices.contains(position - 1) {
-                copy(model.visibleCards[position - 1].id)
+            act(on: { [model] in model.visibleCards.indices.contains(position - 1) ? model.visibleCards[position - 1].id : nil }) { [weak self] in
+                self?.choose($0)
             }
+        case .extendSelection(let direction):
+            model.extendMarks(direction)
+        case .selectAll:
+            model.markAll()
+        case .clearMarks:
+            model.marks.clear()
+        case .queueSelection:
+            act { [model] in model.queueForPasting([$0]) }
         case .pasteIntoCollection:
             Task { await model.pasteClipboardIntoCollection() }
         case .none:
             return false
         }
         return true
+    }
+
+    /// Commands that several chosen cards share. The others are about one card and stay so.
+    private func handleMarked(_ action: PanelKeyAction, _ event: NSEvent) -> Bool {
+        let ids = model.marks.itemIDs
+        switch action {
+        case .copySelection, .copySelectionAsPlainText:
+            let pastes = event.keyCode != PanelKeyBindings.cKeyCode && settings.settings.pastesDirectly
+            Task { if await model.copyMarked(), pastes { pasteAfterDismissal() } }
+        case .deleteSelection: if !event.isARepeat { Task { await model.delete(ids) } }
+        case .togglePin: Task { await model.togglePins(ids) }
+        case .queueSelection: model.queueForPasting(ids)
+        default: return false
+        }
+        return true
+    }
+
+    /// Runs a command on the card it is meant for. While a search is still being answered,
+    /// that is the card the answer brings, not the one left over from the search before.
+    private func act(on target: (@MainActor () -> ClipboardItemID?)? = nil, _ command: @escaping @MainActor (ClipboardItemID) -> Void) {
+        let target = target ?? { [model] in model.pasteTarget }
+        guard !model.isSettled else {
+            if let itemID = target() { command(itemID) }
+            return
+        }
+        let generation = visibilityGeneration
+        Task { @MainActor [weak self] in
+            guard let self, await self.model.settle(), self.visibilityGeneration == generation, let itemID = target() else { return }
+            command(itemID)
+        }
+    }
+
+    /// Whether ⌘C in a preview belongs to text the user selected there.
+    private var hasSelectedPreviewText: Bool {
+        guard let responder = panel?.firstResponder else { return false }
+        if let textView = responder as? NSTextView { return !textView.isFieldEditor && textView.selectedRange().length > 0 }
+        return responder !== panel && !(responder is NSTextField) && responder.responds(to: #selector(NSText.copy(_:)))
     }
 
     /// Whether the keys belong to a text input.

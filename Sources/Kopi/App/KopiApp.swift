@@ -74,6 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: GlobalHotKey?
     private var radialController: RadialController?
     private var hover: HoverRevealMonitor?
+    private var pasteQueueHotKey: GlobalHotKey?
+    private var pasteQueueSubscription: AnyCancellable?
+    private var pauseTimer: Task<Void, Never>?
+    private let toast = PanelToastController()
     private var settingsSubscription: AnyCancellable?
     private var captureSubscription: AnyCancellable?
 
@@ -157,7 +161,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarController = MenuBarController(
             toggle: { [weak panelController] in panelController?.toggle() },
             open: { [weak panelController] in panelController?.open(from: "menu") },
-            togglePause: { [weak environment] in environment?.settings.update { $0.isCapturePaused.toggle() } },
+            togglePause: { [weak environment] in
+                environment?.settings.update { $0.isCapturePaused ? $0.resumeCapture() : $0.pauseCapture() }
+            },
+            pauseFor: { [weak environment] duration in environment?.settings.update { $0.pauseCapture(for: duration) } },
+            queue: environment.panelModel.pasteQueue,
+            pasteNext: { [weak self] in self?.pasteNextInQueue() },
+            openRecentlyDeleted: { [weak environment, weak panelController] in
+                panelController?.open(from: "menu")
+                environment?.panelModel.openRecentlyDeleted()
+            },
             clearHistory: { [weak environment] in environment?.clearHistory(withConfirmation: true) },
             openSettings: { [weak panelController, weak settingsWindowController] in
                 panelController?.showSettings { [weak settingsWindowController] in settingsWindowController?.show() }
@@ -186,9 +199,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] state in
                 MainActor.assumeIsolated {
                     guard let self, let environment = self.environment else { return }
-                    self.menuBarController?.update(captureState: state, hotkey: environment.settings.settings.activeHotkey)
+                    self.menuBarController?.update(captureState: state, settings: environment.settings.settings)
                 }
             }
+
+        let pasteQueue = environment.panelModel.pasteQueue
+        pasteQueue.announce = { [weak self] in self?.toast.show($0, on: ScreenGeometry.displayUnderPointer()) }
+        // The shortcut is only taken while there is something to paste with it.
+        pasteQueueSubscription = pasteQueue.$queue.map(\.isActive).removeDuplicates().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.registerPasteQueueHotKey() }
+        }
 
         Task { @MainActor in
             await environment.start()
@@ -211,8 +231,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.appearance = settings.appearance.nsAppearance
         environment.apply(settings: settings)
         panelController?.settingsDidChange()
-        radialController?.configure(enabled: settings.radialEnabled, trigger: settings.radialTrigger,
-                                    usesDepthEffects: KopiDepth.isAllowed(bySetting: settings.usesDepthEffects))
+        let usesDepthEffects = KopiDepth.isAllowed(bySetting: settings.usesDepthEffects)
+        radialController?.configure(enabled: settings.radialEnabled, trigger: settings.radialTrigger, usesDepthEffects: usesDepthEffects,
+                                    options: settings.radialOptions, pastesDirectly: settings.pastesDirectly)
+        toast.usesDepthEffects = usesDepthEffects
+        registerPasteQueueHotKey()
+        scheduleEndOfPause(settings)
         if hotKey?.register(settings.activeHotkey, onPress: { [weak panelController] in panelController?.toggle() }) == false,
            settings.activeHotkey != nil {
             environment.panelModel.queueStatus("That shortcut is already taken by another application.")
@@ -220,7 +244,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hover?.configure(enabled: settings.hoverReveal.isEnabled, delay: settings.hoverReveal.delay) { [weak panelController] in
             panelController?.openFromHover()
         }
-        menuBarController?.update(captureState: environment.captureStatus.state, hotkey: settings.activeHotkey)
+        menuBarController?.update(captureState: environment.captureStatus.state, settings: settings)
+    }
+
+    private func registerPasteQueueHotKey() {
+        guard let environment else { return }
+        let settings = environment.settings.settings
+        let hotKey = pasteQueueHotKey ?? GlobalHotKey(identifier: 3)
+        pasteQueueHotKey = hotKey
+        let isActive = environment.panelModel.pasteQueue.queue.isActive
+        let registered = hotKey.register(isActive ? settings.pasteQueueHotkey : nil, onPress: { [weak self] in self?.pasteNextInQueue() })
+        if isActive, !registered {
+            toast.show("\(settings.pasteQueueHotkey.displayString) is taken by another application. Choose another shortcut in Settings",
+                       on: ScreenGeometry.displayUnderPointer())
+        }
+    }
+
+    private func pasteNextInQueue() {
+        guard let environment else { return }
+        let shortcut = environment.settings.settings.pasteQueueHotkey.displayString
+        panelController?.makeWay(for: "pasting from the queue") {
+            await environment.panelModel.pasteQueue.pasteNext(shortcut: shortcut)
+        }
+    }
+
+    /// Ends a pause that was only meant to last a while, also when that moment passed while the
+    /// Mac slept or Kopi was closed.
+    private func scheduleEndOfPause(_ settings: KopiSettings) {
+        pauseTimer?.cancel()
+        pauseTimer = nil
+        guard settings.isCapturePaused, let end = settings.capturePausedUntil else { return }
+        pauseTimer = Task { [weak self] in
+            let wait = end.timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            guard !Task.isCancelled, let store = self?.environment?.settings, store.settings.pauseIsOver() else { return }
+            store.update { $0.resumeCapture() }
+        }
+    }
+
+    /// `kopi://open` and `kopi://search?text=…`, for Raycast, Alfred and Shortcuts. Any web page
+    /// can call these too, so they only ever show the panel and never touch a card.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let environment, let command = urls.compactMap(KopiLink.init).last else { return }
+        panelController?.open(from: "link")
+        guard case .search(let text) = command else { return }
+        environment.panelModel.showSearch(text)
     }
 
     private func presentStartupFailure(_ error: any Error) {

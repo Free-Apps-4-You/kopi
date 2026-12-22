@@ -47,6 +47,39 @@ public struct HoverReveal: Sendable, Hashable, Codable {
     public var dwell: Duration { .seconds(delay) }
 }
 
+/// Size of the radial wheel.
+public enum RadialSize: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    case small, regular, large
+    public var id: String { rawValue }
+    public var displayName: String { rawValue.capitalized }
+    public var scale: Double {
+        switch self { case .small: 0.84; case .regular: 1; case .large: 1.18 }
+    }
+}
+
+/// How the radial wheel looks and reacts.
+public struct RadialOptions: Sendable, Hashable, Codable {
+    public static let segmentCounts = [4, 6, 8]
+    /// Distances in points on a wheel of regular size.
+    public static let activationRange: ClosedRange<Double> = 4 ... 40
+    public static let cancelRange: ClosedRange<Double> = RadialGeometry.cancelRadius ... 100
+    public static let `default` = RadialOptions()
+
+    public var size: RadialSize
+    public var segmentCount: Int
+    /// How far the pointer has to move before it selects anything.
+    public var activationDistance: Double
+    /// Letting go this close to the center cancels.
+    public var cancelRadius: Double
+
+    public init(size: RadialSize = .regular, segmentCount: Int = 8, activationDistance: Double = 12, cancelRadius: Double = RadialGeometry.cancelRadius) {
+        self.size = size
+        self.segmentCount = Self.segmentCounts.min { abs($0 - segmentCount) < abs($1 - segmentCount) } ?? 8
+        self.activationDistance = min(max(activationDistance, Self.activationRange.lowerBound), Self.activationRange.upperBound)
+        self.cancelRadius = min(max(cancelRadius, Self.cancelRange.lowerBound), Self.cancelRange.upperBound)
+    }
+}
+
 /// Everything the Settings window persists in `UserDefaults`.
 ///
 /// History retention is deliberately absent: it belongs to ``HistoryStore``, which
@@ -71,6 +104,8 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     /// who knows Kopi already.
     public var hasSeenWelcome: Bool
     public var isCapturePaused: Bool
+    /// When a pause ends by itself; `nil` while it lasts until the user resumes.
+    public var capturePausedUntil: Date?
     /// Opt in to importing content copied before the app was launched.
     public var capturesClipboardOnLaunch: Bool
     /// Leaves out copies marked as passwords or as temporary content.
@@ -81,6 +116,19 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     public var notesFolderIDs: [String]
     /// Distinguishes first-run defaults from deliberately excluding every folder.
     public var notesFoldersConfigured: Bool
+    /// Choosing a card also pastes it into the application in front. Needs the user's
+    /// permission in macOS, so it is never on by itself.
+    public var pastesDirectly: Bool
+    /// Pastes the next card of the paste queue.
+    public var pasteQueueHotkey: HotkeyDefinition
+    public var radialOptions: RadialOptions
+    /// Reads the text in copied images on this Mac, so they can be searched.
+    public var searchesImageText: Bool
+    public var storageLimit: StorageLimit
+    public var deletedCardRetention: DeletedCardRetention
+
+    /// ⌃⌥V, next to the shortcut that opens Kopi.
+    public static let defaultPasteQueueHotkey = HotkeyDefinition(keyCode: 9, modifiers: [.control, .option], keyLabel: "V")
 
     public init(
         radialEnabled: Bool = true,
@@ -96,11 +144,18 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         usesDepthEffects: Bool = true,
         hasSeenWelcome: Bool = false,
         isCapturePaused: Bool = false,
+        capturePausedUntil: Date? = nil,
         capturesClipboardOnLaunch: Bool = false,
         skipsConfidentialCopies: Bool = true,
         excludedApplications: [String] = [],
         notesFolderIDs: [String] = [],
-        notesFoldersConfigured: Bool = false
+        notesFoldersConfigured: Bool = false,
+        pastesDirectly: Bool = false,
+        pasteQueueHotkey: HotkeyDefinition = KopiSettings.defaultPasteQueueHotkey,
+        radialOptions: RadialOptions = .default,
+        searchesImageText: Bool = true,
+        storageLimit: StorageLimit = .unlimited,
+        deletedCardRetention: DeletedCardRetention = .oneDay
     ) {
         self.radialTrigger = radialTrigger
         self.radialEnabled = radialEnabled
@@ -115,11 +170,18 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         self.usesDepthEffects = usesDepthEffects
         self.hasSeenWelcome = hasSeenWelcome
         self.isCapturePaused = isCapturePaused
+        self.capturePausedUntil = capturePausedUntil
         self.capturesClipboardOnLaunch = capturesClipboardOnLaunch
         self.skipsConfidentialCopies = skipsConfidentialCopies
         self.excludedApplications = excludedApplications
         self.notesFolderIDs = notesFolderIDs
         self.notesFoldersConfigured = notesFoldersConfigured || !notesFolderIDs.isEmpty
+        self.pastesDirectly = pastesDirectly
+        self.pasteQueueHotkey = pasteQueueHotkey
+        self.radialOptions = radialOptions
+        self.searchesImageText = searchesImageText
+        self.storageLimit = storageLimit
+        self.deletedCardRetention = deletedCardRetention
     }
 
     /// Decoded field by field so a stored value written by an earlier build keeps
@@ -145,11 +207,35 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         usesDepthEffects = value(.usesDepthEffects, default: defaults.usesDepthEffects)
         hasSeenWelcome = value(.hasSeenWelcome, default: true)
         isCapturePaused = value(.isCapturePaused, default: defaults.isCapturePaused)
+        capturePausedUntil = value(.capturePausedUntil, default: Date?.none)
         capturesClipboardOnLaunch = value(.capturesClipboardOnLaunch, default: defaults.capturesClipboardOnLaunch)
         skipsConfidentialCopies = value(.skipsConfidentialCopies, default: defaults.skipsConfidentialCopies)
         excludedApplications = value(.excludedApplications, default: [])
         notesFolderIDs = value(.notesFolderIDs, default: [])
         notesFoldersConfigured = value(.notesFoldersConfigured, default: !notesFolderIDs.isEmpty)
+        pastesDirectly = value(.pastesDirectly, default: defaults.pastesDirectly)
+        pasteQueueHotkey = value(.pasteQueueHotkey, default: defaults.pasteQueueHotkey)
+        radialOptions = value(.radialOptions, default: defaults.radialOptions)
+        searchesImageText = value(.searchesImageText, default: defaults.searchesImageText)
+        storageLimit = value(.storageLimit, default: defaults.storageLimit)
+        deletedCardRetention = value(.deletedCardRetention, default: defaults.deletedCardRetention)
+    }
+
+    /// Pauses saving copies, for a while or until it is resumed.
+    public mutating func pauseCapture(for duration: TimeInterval? = nil, now: Date = Date()) {
+        isCapturePaused = true
+        capturePausedUntil = duration.map(now.addingTimeInterval)
+    }
+
+    public mutating func resumeCapture() {
+        isCapturePaused = false
+        capturePausedUntil = nil
+    }
+
+    /// Whether a pause was only meant to last until a moment that is over.
+    public func pauseIsOver(at now: Date = Date()) -> Bool {
+        guard isCapturePaused, let capturePausedUntil else { return false }
+        return capturePausedUntil <= now
     }
 
     /// The shortcut to register, or `nil` when the user turned the hotkey off.

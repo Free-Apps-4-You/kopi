@@ -89,12 +89,6 @@ struct CardPreviewBody: View {
                     .lineLimit(3)
                     .truncationMode(.middle)
             }
-            if let label = item.label, !label.isEmpty {
-                Text(label, matching: searchText)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

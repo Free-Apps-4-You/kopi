@@ -44,6 +44,7 @@ enum ShowcaseRenderer {
 
         let environment = try AppEnvironment.showcase(rootDirectory: root)
         let cards = try await seed(environment)
+        await environment.panelModel.reloadFolders()
         await environment.panelModel.reloadAll()
 
         try await renderPanel(environment, cards: cards, into: outputDirectory)
@@ -78,7 +79,7 @@ enum ShowcaseRenderer {
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
         // A search that narrows the history down to a few cards.
-        model.queryText = "showcase"
+        model.queryText = "keep"
         await model.reload(.allClipboard)
         try capture(PanelRootView(model: model, commands: commands),
                     size: panelSize, name: "panel-search", into: directory)
@@ -150,6 +151,8 @@ enum ShowcaseRenderer {
         await model.load()
         try capture(SettingsView(model: model),
                     size: CGSize(width: 760, height: 560), name: "settings", into: directory)
+        try capture(SettingsView(model: model, tab: .privacy),
+                    size: CGSize(width: 600, height: 568), name: "kopi-privacy", into: directory)
     }
 
     // MARK: - Sample content
@@ -175,7 +178,7 @@ enum ShowcaseRenderer {
         """
         let codeResult = try await store.insert(ClipboardItemInsertion(
             kind: .text,
-            label: "Showcase",
+            label: "Landing page idea",
             text: code,
             representations: [ClipboardRepresentation(kind: .plainText, payload: .text(code))],
             sourceApp: SourceAppInfo(bundleIdentifier: "com.apple.dt.Xcode", name: "Xcode"),
@@ -187,7 +190,7 @@ enum ShowcaseRenderer {
         let linkURL = URL(string: "https://github.com/Free-Apps-4-You/kopi")!
         let linkResult = try await store.insert(ClipboardItemInsertion(
             kind: .link,
-            label: "Showcase · Free & open source",
+            label: "Free & open source",
             text: linkURL.absoluteString,
             url: linkURL,
             representations: [
@@ -203,7 +206,7 @@ enum ShowcaseRenderer {
         let thought = "A thought worth keeping. A link worth revisiting. A little less retyping. Your clipboard, ready when you need it."
         let thoughtResult = try await store.insert(ClipboardItemInsertion(
             kind: .text,
-            label: "Showcase · Keep the good stuff close",
+            label: "Keep the good stuff close",
             text: thought,
             representations: [ClipboardRepresentation(kind: .plainText, payload: .text(thought))],
             sourceApp: SourceAppInfo(bundleIdentifier: "com.apple.Notes", name: "Notes"),
@@ -215,7 +218,7 @@ enum ShowcaseRenderer {
         let colour = "#5E7CF8"
         let colourResult = try await store.insert(ClipboardItemInsertion(
             kind: .text,
-            label: "Showcase · Brand blue",
+            label: "Brand blue",
             text: colour,
             representations: [ClipboardRepresentation(kind: .plainText, payload: .text(colour))],
             sourceApp: SourceAppInfo(bundleIdentifier: "com.apple.Preview", name: "Preview"),
@@ -235,7 +238,7 @@ enum ShowcaseRenderer {
         ])
         let richResult = try await store.insert(ClipboardItemInsertion(
             kind: .richText,
-            label: "Showcase · Formatted",
+            label: "What’s new",
             text: document.plainText,
             representations: [
                 ClipboardRepresentation(kind: .plainText, payload: .text(document.plainText)),
@@ -252,7 +255,7 @@ enum ShowcaseRenderer {
             let snapshot = try await assetStore.importData(imageData, kind: .image, fileExtension: "png")
             let imageResult = try await store.insert(ClipboardItemInsertion(
                 kind: .image,
-                label: "Showcase · Design",
+                label: "Hero artwork",
                 representations: [ClipboardRepresentation(kind: .png, payload: .asset(snapshot.reference))],
                 sourceApp: SourceAppInfo(bundleIdentifier: "com.apple.screencapture", name: "Screenshot"),
                 capturedAt: now.addingTimeInterval(-14_400)
@@ -263,7 +266,7 @@ enum ShowcaseRenderer {
         // Files copied from the Finder.
         let filesResult = try await store.insert(ClipboardItemInsertion(
             kind: .files,
-            label: "Showcase · Assets",
+            label: "Launch assets",
             representations: [],
             fileReferences: [
                 FileReference(path: "/Users/mac/Design/Assets/icon-grid.svg",
@@ -282,7 +285,7 @@ enum ShowcaseRenderer {
         let collectionText = "A reusable snippet that stays on the collection shelf until it is removed."
         let collectionResult = try await store.insert(ClipboardItemInsertion(
             kind: .text,
-            label: "Showcase · Reusable snippet",
+            label: "Reusable snippet",
             text: collectionText,
             representations: [ClipboardRepresentation(kind: .plainText, payload: .text(collectionText))],
             sourceApp: SourceAppInfo(bundleIdentifier: "com.kopi.app", name: "Kopi"),
@@ -290,6 +293,26 @@ enum ShowcaseRenderer {
             destination: .collection
         ))
         cards.append(ShowcaseCard(id: collectionResult.summary.id, kind: .text, summary: collectionResult.summary))
+
+        // More of the shelf, sorted into folders.
+        let snippets = try await store.saveFolder(ClipFolder(name: "Snippets", tint: .purple, symbol: "terminal"))
+        let work = try await store.saveFolder(ClipFolder(name: "Work", tint: .blue, symbol: "briefcase"))
+        try await store.setFolder(snippets.id, for: [collectionResult.itemID])
+        let templates = [
+            ("Reply to a customer", "Hi {{name}}, thank you for writing. Your order ships on {{date}}.", work),
+            ("Meeting notes", "Agenda for {{project}}\n1. Where we are\n2. What is next", work),
+            ("Clean up branches", "git branch --merged | grep -v main | xargs git branch -d", snippets)
+        ]
+        for (index, (label, text, folder)) in templates.enumerated() {
+            let result = try await store.insert(ClipboardItemInsertion(
+                kind: .text, label: label, text: text,
+                representations: [ClipboardRepresentation(kind: .plainText, payload: .text(text))],
+                sourceApp: SourceAppInfo(bundleIdentifier: "com.kopi.app", name: "Kopi"),
+                capturedAt: now.addingTimeInterval(-50_000 - Double(index) * 9_000),
+                destination: .collection
+            ))
+            try await store.setFolder(folder.id, for: [result.itemID])
+        }
 
         // One pinned card, which retention and Clear History leave alone.
         if let link = cards.first(where: { $0.kind == .link }) {

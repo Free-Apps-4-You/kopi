@@ -13,12 +13,15 @@ final class RadialWindowContent: NSView {
     private var focused: Int?
     private var itemCount = 0
     private let host: NSHostingView<RadialView>
+    /// Size of the wheel, compared with the geometry it is laid out in.
+    private let scale: CGFloat
     private let notifications = NSWorkspace.shared.notificationCenter
     private nonisolated(unsafe) var observer: (any NSObjectProtocol)?
 
     init(rootView: RadialView) {
         host = NSHostingView(rootView: rootView)
-        super.init(frame: NSRect(x: 0, y: 0, width: RadialGeometry.windowWidth, height: RadialGeometry.windowHeight))
+        scale = CGFloat(rootView.state.options.size.scale)
+        super.init(frame: NSRect(x: 0, y: 0, width: RadialGeometry.windowWidth * scale, height: RadialGeometry.windowHeight * scale))
         blur.material = .hudWindow
         blur.blendingMode = .behindWindow
         blur.state = .active
@@ -71,19 +74,19 @@ final class RadialWindowContent: NSView {
     /// itself remains stationary; shared boundary rays keep the blur inside the
     /// focused wedge, with no halo around its unchanged neighbors.
     private func updateBackdrop(animated: Bool) {
-        let radius = CGFloat(RadialGeometry.outerRadius)
-        let center = CGPoint(x: RadialGeometry.wheelCenterX,
-                             y: bounds.height - CGFloat(RadialGeometry.wheelCenterY))
+        let radius = CGFloat(RadialGeometry.outerRadius) * scale
+        let center = CGPoint(x: CGFloat(RadialGeometry.wheelCenterX) * scale,
+                             y: bounds.height - CGFloat(RadialGeometry.wheelCenterY) * scale)
         let path = CGMutablePath()
         path.addArc(center: center, radius: radius, startAngle: 0, endAngle: 2 * .pi, clockwise: true)
         path.closeSubpath()
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let count = max(0, min(8, itemCount))
         for index in 0..<count {
-            let scale: CGFloat = index == focused && !reduced
+            let zoom: CGFloat = index == focused && !reduced
                 ? CGFloat(count == 1 ? RadialGeometry.singleItemHoverScale : RadialGeometry.hoverScale) : 1
-            var transform = CGAffineTransform(a: scale, b: 0, c: 0, d: -scale,
-                                              tx: center.x - radius * scale, ty: center.y + radius * scale)
+            var transform = CGAffineTransform(a: zoom, b: 0, c: 0, d: -zoom,
+                                              tx: center.x - radius * zoom, ty: center.y + radius * zoom)
             let wedge = RadialSegment(index: index, count: count)
                 .path(in: CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)).cgPath
             if let mapped = wedge.copy(using: &transform) { path.addPath(mapped) }

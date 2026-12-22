@@ -178,8 +178,10 @@ extension HistoryStore {
             conditions.append("i.is_collection = 1")
         }
         if !query.includesCollection { conditions.append("i.is_collection = 0") }
-        if !query.kinds.isEmpty {
-            let kinds = query.kinds.map(\.rawValue).sorted()
+        let search = SearchSyntax(query.text)
+        if !query.kinds.isEmpty || !search.kinds.isEmpty {
+            let wanted = query.kinds.isEmpty ? search.kinds : (search.kinds.isEmpty ? query.kinds : query.kinds.intersection(search.kinds))
+            let kinds = wanted.map(\.rawValue).sorted()
             let placeholders = kinds.enumerated().map { ":kind\($0.offset)" }.joined(separator: ", ")
             conditions.append("i.kind IN (\(placeholders))")
             for (index, kind) in kinds.enumerated() {
@@ -191,15 +193,34 @@ extension HistoryStore {
             if SourceAppInfo.canonicalBundleIdentifier(identifier) == SourceAppInfo.kopiBundleIdentifier {
                 let identifiers = SourceAppInfo.kopiBundleIdentifiers
                 let placeholders = identifiers.indices.map { ":app\($0)" }.joined(separator: ", ")
-                conditions.append("i.source_app_bundle_id IN (\(placeholders))")
+                conditions.append("i.id IN (SELECT item_id FROM clip_item_source WHERE bundle_id IN (\(placeholders)))")
                 for (index, identifier) in identifiers.enumerated() { arguments["app\(index)"] = identifier }
             } else {
-                conditions.append("i.source_app_bundle_id = :sourceApp")
+                conditions.append("i.id IN (SELECT item_id FROM clip_item_source WHERE bundle_id = :sourceApp)")
                 arguments["sourceApp"] = identifier
             }
         }
+        if let folderID = query.folderID {
+            conditions.append("i.folder_id = :folder")
+            arguments["folder"] = folderID.rawValue
+        }
+        if !search.applications.isEmpty {
+            let names = search.applications.indices.map { "instr(lower(name), :named\($0)) > 0 OR lower(bundle_id) = :named\($0)" }
+            conditions.append("i.id IN (SELECT item_id FROM clip_item_source WHERE \(names.joined(separator: " OR ")))")
+            for (index, name) in search.applications.enumerated() { arguments["named\(index)"] = name.lowercased() }
+        }
+        if let isPinned = search.isPinned { conditions.append("i.is_pinned = \(isPinned ? 1 : 0)") }
+        if let isCollected = search.isCollected { conditions.append("i.is_collection = \(isCollected ? 1 : 0)") }
+        if let from = search.from {
+            conditions.append("i.last_copied_at >= :from")
+            arguments["from"] = from.timeIntervalSinceReferenceDate
+        }
+        if let until = search.until {
+            conditions.append("i.last_copied_at < :until")
+            arguments["until"] = until.timeIntervalSinceReferenceDate
+        }
 
-        let searchText = query.searchText
+        let searchText = search.text
         if !searchText.isEmpty {
             if let pattern = ClipboardSearchText.fullTextPattern(for: searchText) {
                 mode = .fullTextIndex
@@ -269,6 +290,7 @@ extension HistoryStore {
                         existing.rowID
                     ]
                 )
+                try recordSource(db, insertion.sourceApp, of: ClipboardItemID(rawValue: existing.id), at: insertion.capturedAt)
             }
             try recordOwnCopyIfNeeded(db, origin: insertion.origin)
             let refreshed = try summaryRow(db, id: ClipboardItemID(rawValue: existing.id)) ?? existing
@@ -308,6 +330,7 @@ extension HistoryStore {
         )
         let rowID = db.lastInsertedRowID
         try indexSearchText(db, rowID: rowID, foldedText: folded)
+        try recordSource(db, insertion.sourceApp, of: insertion.id, at: insertion.capturedAt)
         try writeChildren(
             db,
             itemID: insertion.id,
@@ -320,6 +343,23 @@ extension HistoryStore {
             throw HistoryStoreError.invalidInsertion("insert did not persist \(insertion.id)")
         }
         return .inserted(row.summary())
+    }
+
+    /// Remembers that a card was copied from an application, and shows it as the card's source.
+    /// The same text is often copied in more than one, and filtering by either has to find it.
+    static func recordSource(_ db: Database, _ app: SourceAppInfo?, of itemID: ClipboardItemID, at date: Date) throws {
+        guard let app, let identifier = app.bundleIdentifier, !identifier.isEmpty else { return }
+        try db.execute(
+            sql: """
+            INSERT INTO clip_item_source(item_id, bundle_id, name, last_copied_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(item_id, bundle_id) DO UPDATE SET name = COALESCE(excluded.name, name), last_copied_at = excluded.last_copied_at
+            """,
+            arguments: [itemID.rawValue, identifier, app.name, date.timeIntervalSinceReferenceDate]
+        )
+        try db.execute(
+            sql: "UPDATE clip_item SET source_app_bundle_id = ?, source_app_name = ?, source_app_process_id = ? WHERE id = ?",
+            arguments: [identifier, app.name, app.processIdentifier.map { Int($0) }, itemID.rawValue]
+        )
     }
 
     /// The card an insertion of this content collapses onto: the newest unedited card
@@ -335,7 +375,9 @@ extension HistoryStore {
         destination: CaptureDestination,
         label: String? = nil
     ) throws -> ClipItemSummaryRow? {
-        var sql = ClipItemSummaryRow.summarySelect + " WHERE i.fingerprint = ? AND i.is_edited = 0"
+        // Named, because SQLite may otherwise walk through the whole history by date for the
+        // sake of the ordering below, on every single copy.
+        var sql = ClipItemSummaryRow.summarySelect + " INDEXED BY clip_item_fingerprint WHERE i.fingerprint = ? AND i.is_edited = 0"
         var arguments: StatementArguments = [fingerprint.rawValue]
         if let label {
             sql += " AND i.label = ?"
@@ -497,12 +539,17 @@ extension HistoryStore {
         return try collectUnreferencedAssets(db)
     }
 
-    /// Assets that no card references any more. A pinned card protects its assets by
-    /// referencing them, so nothing here can belong to one.
+    /// Assets that no card references any more, not even a deleted one that can still be
+    /// brought back. A pinned card protects its assets by referencing them, so nothing here
+    /// can belong to one.
     static func collectUnreferencedAssets(_ db: Database) throws -> AssetGarbageCollection {
         let doomed = try ClipAssetRow.fetchAll(
             db,
-            sql: "SELECT * FROM clip_asset WHERE NOT EXISTS (SELECT 1 FROM clip_asset_reference r WHERE r.asset_id = clip_asset.id)"
+            sql: """
+            SELECT * FROM clip_asset
+            WHERE NOT EXISTS (SELECT 1 FROM clip_asset_reference r WHERE r.asset_id = clip_asset.id)
+                AND NOT EXISTS (SELECT 1 FROM clip_trash_asset t WHERE t.asset_id = clip_asset.id)
+            """
         )
         guard !doomed.isEmpty else { return AssetGarbageCollection() }
         for asset in doomed {
@@ -535,7 +582,10 @@ extension HistoryStore {
         } else {
             itemIDs = []
         }
-        let garbage = try deleteItems(db, itemIDs: itemIDs)
+        // History that ends with the session does not live on among the deleted cards.
+        if retention.isSessionScoped, trigger == .startup || trigger == .sessionEnd { try emptyTrash(db) }
+        var garbage = try deleteItems(db, itemIDs: itemIDs)
+        if itemIDs.isEmpty, retention.isSessionScoped { garbage = try collectUnreferencedAssets(db) }
         let report = HistoryCleanupReport(
             trigger: trigger,
             retention: retention,

@@ -18,7 +18,7 @@ struct ClipboardEditorView: View {
 
     var body: some View {
         Group {
-            ZStack(alignment: .top) {
+            ZStack {
                 OverlayBackdrop { model.cancelEditor() }
 
                 OverlaySurface {
@@ -36,9 +36,9 @@ struct ClipboardEditorView: View {
                         footer(editor)
                     }
                 }
-                .frame(maxWidth: 620, maxHeight: 460, alignment: .topLeading)
-                .padding(.horizontal, 50)
-                .padding(.vertical, 34)
+                .frame(maxWidth: 680, maxHeight: editor.kind == .text || editor.kind == .richText ? 480 : nil)
+                .padding(.horizontal, 40)
+                .padding(.vertical, 12)
             }
             .onAppear {
                 switch editor.kind {
@@ -75,12 +75,11 @@ struct ClipboardEditorView: View {
                 labelField(editor)
                 VStack(alignment: .leading, spacing: 6) {
                     fieldTitle("Text")
-                    RichTextEditorView(document: Binding(
+                    RichTextField(document: Binding(
                         get: { editor.richText },
                         set: { value in model.updateEditor { $0.richText = value; $0.text = value.plainText } }
                     ))
-                    .frame(minHeight: 200)
-                    .kopiInputSurface()
+                    .frame(minHeight: 180, maxHeight: .infinity)
                 }
             case .link:
                 labelField(editor)
@@ -123,8 +122,8 @@ struct ClipboardEditorView: View {
 
     private func fieldTitle(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(KopiTheme.secondaryText)
             .padding(.leading, 2)
     }
 
@@ -137,8 +136,8 @@ struct ClipboardEditorView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Text("Saving changes the stored card; the clipboard changes when you copy or paste.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(KopiTheme.secondaryText)
                     .lineLimit(2)
             }
             Spacer(minLength: 8)

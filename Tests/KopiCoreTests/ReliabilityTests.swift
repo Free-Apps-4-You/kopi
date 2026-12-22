@@ -208,18 +208,19 @@ struct ReliabilityTests {
         _ = try await store.setPinned(true, for: id)
         let before = try #require(await store.detail(for: id))
 
-        let deleted = try #require(await store.deleteKeepingUndo(id))
+        #expect(try await store.moveToTrash([id]).map(\.id) == [id])
         #expect(try await store.summary(for: id) == nil)
-        try await store.restore(deleted)
+        #expect(try await store.restoreFromTrash([id]) == [id])
         #expect(try await store.detail(for: id) == before)
         #expect(try await store.page(HistoryQuery(text: "q3 plan")).itemIDs == [id])
         #expect(await workspace.assetStore.contains(try #require(before.fileSnapshots.first)))
 
-        let final = try #require(await store.deleteKeepingUndo(id))
+        #expect(try await store.moveToTrash([id]).count == 1)
         #expect(await workspace.assetStore.contains(try #require(before.fileSnapshots.first)))
-        await store.finishDeletion(final)
+        try await store.removeFromTrash([id])
         #expect(await workspace.assetStore.contains(try #require(before.fileSnapshots.first)) == false)
-        #expect(try await store.deleteKeepingUndo(id) == nil)
+        #expect(try await store.moveToTrash([id]).isEmpty)
+        #expect(try await store.restoreFromTrash([id]).isEmpty)
     }
 
     @Test("A card whose stored image is missing can still be deleted")
@@ -229,7 +230,7 @@ struct ReliabilityTests {
         let id = try await workspace.store.insert(imageInsertion(asset: asset.reference)).itemID
         try await DatabaseQueue(path: workspace.databasePath).write { try $0.execute(sql: "DELETE FROM clip_asset_reference") }
         await #expect(throws: HistoryStoreError.self) { try await workspace.store.detail(for: id) }
-        #expect(try await workspace.store.deleteKeepingUndo(id) != nil)
+        #expect(try await workspace.store.moveToTrash([id]).count == 1)
         #expect(try await workspace.store.count() == 0)
     }
 
@@ -578,7 +579,7 @@ struct PanelAdditionTests {
         await panel.undoDeletion()
         #expect(panel.visibleCards.map(\.id) == ids)
         #expect(panel.selection == ids[1])
-        #expect(panel.pendingDeletion == nil)
+        #expect(panel.canUndoDeletion == false)
 
         await panel.delete(ids[0])
         await panel.finishPendingDeletion()

@@ -52,7 +52,7 @@ jobs:
             # drawn. Only the tests that do are excluded; they run on Apple Silicon.
             swift test --no-parallel \
               --skip panelBackgroundDoesNotDependOnBackdropCompositing \
-              --skip 'FocusedSurfacesTests/(radialPicker|panel)\('
+              --skip 'FocusedSurfacesTests/(radialPicker|panel|sheets)\('
           else
             swift test --no-parallel
           fi

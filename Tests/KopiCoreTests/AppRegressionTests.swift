@@ -158,6 +158,9 @@ struct AppRegressionTests {
         #expect(!fixture.notes.isIncluded(folder))
         #expect(fixture.notes.notes.isEmpty)
         #expect(fixture.settings.settings.notesFoldersConfigured)
+        // Leaving one folder out keeps the others; only leaving out every one empties the choice.
+        #expect(fixture.settings.settings.notesFolderIDs == [NotesFixtures.otherFolderID.rawValue])
+        fixture.notes.setIncluded(false, for: NotesFixtures.otherFolder)
         #expect(fixture.settings.settings.notesFolderIDs.isEmpty)
         let persisted = try JSONDecoder().decode(KopiSettings.self, from: JSONEncoder().encode(fixture.settings.settings))
         #expect(persisted.notesFoldersConfigured)

@@ -47,6 +47,9 @@ public actor CaptureProcessor {
         }
     }
 
+    /// Lets go of every decoded picture. They are read again when they are needed.
+    public func clearThumbnails() async { await thumbnailCache.removeAll() }
+
     // MARK: - Kind
 
     /// A single decodable image file is an image, including clipboard screenshot

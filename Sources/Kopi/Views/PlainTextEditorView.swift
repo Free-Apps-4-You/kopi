@@ -49,11 +49,21 @@ struct PlainTextEditorView: NSViewRepresentable {
 }
 
 private final class ComposerTextView: NSTextView {
+    /// The keyboard went to something else while the editor was on screen. SwiftUI attaches the
+    /// view once more when it starts to leave, which must not take the keyboard back.
+    private var hasGivenUpKeyboard = false
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        if window != nil { hasGivenUpKeyboard = true }
+        return true
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window, window.isKeyWindow else { return }
+            guard let self, let window = self.window, window.isKeyWindow, !self.hasGivenUpKeyboard else { return }
             window.makeFirstResponder(self)
         }
     }

@@ -56,14 +56,17 @@ struct KopiIconButtonStyle: ButtonStyle {
 /// Shared action treatment for sheets; primary actions use the same teal as selection.
 struct KopiActionButtonStyle: ButtonStyle {
     var isPrimary = false
+    /// For a row of actions that must not be taller than its symbols alone.
+    var isCompact = false
 
     func makeBody(configuration: Configuration) -> some View {
-        ActionButtonBody(configuration: configuration, isPrimary: isPrimary)
+        ActionButtonBody(configuration: configuration, isPrimary: isPrimary, isCompact: isCompact)
     }
 
     private struct ActionButtonBody: View {
         let configuration: ButtonStyleConfiguration
         let isPrimary: Bool
+        let isCompact: Bool
         @StateObject private var hovering = PanelState(false)
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.isFocused) private var isFocused
@@ -73,8 +76,8 @@ struct KopiActionButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(.system(size: 11.5, weight: .semibold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.horizontal, isCompact ? 9 : 12)
+                .padding(.vertical, isCompact ? 5 : 7)
                 .foregroundStyle(isPrimary ? KopiTheme.onAccent : Color.primary)
                 .background {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)

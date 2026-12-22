@@ -13,7 +13,7 @@ final class RichCardText: @unchecked Sendable {
     let attributed: NSAttributedString
 
     init?(_ document: RichTextDocument) {
-        let full = RichTextCoding.displayString(from: document)
+        let full = RichTextCoding.displayString(from: document, dropsPageBackground: true)
         guard full.length > 0 else { return nil }
         guard full.length > Self.characterLimit else {
             attributed = full

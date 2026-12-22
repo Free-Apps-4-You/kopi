@@ -30,8 +30,10 @@ public enum RadialGeometry {
 }
 
 public enum RadialSelection {
-    public static func index(x: Double, y: Double, count: Int, previous: Int? = nil) -> Int? {
-        guard count > 0, hypot(x, y) >= RadialGeometry.cancelRadius else { return nil }
+    public static func index(
+        x: Double, y: Double, count: Int, previous: Int? = nil, cancelRadius: Double = RadialGeometry.cancelRadius
+    ) -> Int? {
+        guard count > 0, hypot(x, y) >= cancelRadius else { return nil }
         let slots = min(count, 8)
         let step = 2 * Double.pi / Double(slots)
         let direction = atan2(x, y)
