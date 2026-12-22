@@ -73,9 +73,9 @@ ZIP downloads for each processor under Releases. Both builds require macOS 14+.
 Use the tag annotation for the app's release notes. The workflow adds a processor
 selection table and descriptive labels to the downloads automatically.
 
-The offscreen panel pixel snapshot runs on Apple Silicon. It is excluded on the
-Intel CI virtual machine because its virtual Metal device aborts in SwiftUI's
-`ImageRenderer`; all other tests and the packaged executable self-check run on both.
+The tests that really draw, the offscreen panel pixel snapshot and the surfaces that
+move in depth, run on Apple Silicon. They are excluded on the Intel CI virtual machine
+because its virtual Metal device aborts when it has to draw; all other tests and the packaged executable self-check run on both.
 Radial geometry tests check the drawn contours with Core Graphics, which avoids
 SwiftUI `Path.contains` misclassifying the center during scaling on Intel.
 
