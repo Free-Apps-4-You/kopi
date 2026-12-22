@@ -171,6 +171,19 @@ actor FakeNotesRunner: NotesAutomationRunning {
         unreadable = noteIDs
     }
 
+    private var holdsContentReads = false
+    private var heldReads: [CheckedContinuation<Void, Never>] = []
+
+    /// Keeps every read of a note's text waiting until ``releaseContentReads()``, so that a test
+    /// can change something in the middle of one, however slow the machine is.
+    func holdContentReads() { holdsContentReads = true }
+
+    func releaseContentReads() {
+        holdsContentReads = false
+        heldReads.forEach { $0.resume() }
+        heldReads = []
+    }
+
     func setContentReadDelay(_ delay: Duration, for noteID: NotesNoteID) {
         contentReadDelays[noteID] = delay
     }
@@ -232,6 +245,7 @@ actor FakeNotesRunner: NotesAutomationRunning {
 
     func noteContents(for notes: [NotesNoteLocation]) async throws -> [NotesNoteContent] {
         calls.append(.contents(notes.map(\.id)))
+        if holdsContentReads { await withCheckedContinuation { heldReads.append($0) } }
         for note in notes {
             if let delay = contentReadDelays[note.id] {
                 try await Task.sleep(for: delay)

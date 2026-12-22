@@ -46,7 +46,8 @@ struct OpeningTests {
         KeyboardOwner.shared.isKopi = true
         #expect(PanelAwareFrontmostApp().frontmostApp()?.bundleIdentifier == SourceAppInfo.kopiBundleIdentifier)
         KeyboardOwner.shared.isKopi = false
-        #expect(PanelAwareFrontmostApp().frontmostApp()?.bundleIdentifier != SourceAppInfo.kopiBundleIdentifier)
+        // Whatever is in front on this Mac, which may well be an installed Kopi.
+        #expect(PanelAwareFrontmostApp().frontmostApp()?.bundleIdentifier == NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
     @Test("Tapping the radial shortcut keeps the wheel open, holding it does not")

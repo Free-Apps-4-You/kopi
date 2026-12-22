@@ -86,11 +86,14 @@ struct ReviewRegressionTests {
         let client = NotesAutomationClient(runner: runner, permission: FixedPermissionChecker(.authorized))
         try await client.connect()
         let id = NotesFixtures.noteID(1)
-        await runner.setContentReadDelay(.milliseconds(120), for: id)
+        let reads = await runner.callCount("contents")
+        await runner.holdContentReads()
         async let note = client.notes(withIDs: [id])
-        try await Task.sleep(for: .milliseconds(30))
+        while await runner.callCount("contents") == reads { await Task.yield() }
         await runner.setSummary(NotesFixtures.summary(1, isProtected: true))
+        // Locked notes are not read, so this does not wait for the read that is held.
         _ = try await client.refresh()
+        await runner.releaseContentReads()
         let read = try #require(await note.first)
         #expect(read.metadata.isProtected)
         #expect(read.plainText.isEmpty && read.bodyHTML.isEmpty)
