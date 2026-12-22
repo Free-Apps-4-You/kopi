@@ -103,9 +103,12 @@ struct ClipboardInspiredFeaturesTests {
         harness.frontmostApp.current = SourceAppInfo(bundleIdentifier: "com.example.editor", name: "Editor")
         harness.pasteboard.copyText("New copy while paused")
         await harness.service.setCapturePaused(false)
+        #expect(await harness.service.tick().summary == nil)
+        #expect(harness.pasteboard.snapshotReadCount == 0)
+        harness.pasteboard.copyText("New copy after resuming")
         let external = await harness.service.tick()
         #expect(external.summary?.sourceApp?.name == "Editor")
-        #expect(external.summary?.excerpt == "New copy while paused")
+        #expect(external.summary?.excerpt == "New copy after resuming")
         #expect(try await harness.workspace.store.count() == 1)
     }
 

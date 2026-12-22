@@ -9,11 +9,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let toggle: () -> Void
     private let open: () -> Void
+    private let togglePause: () -> Void
     private let clearHistory: () -> Void
     private let openSettings: () -> Void
     private let quit: () -> Void
 
     private var hotkey: HotkeyDefinition?
+    private var isPaused = false
     private let tooltipOwner = UUID()
     private var tooltipText = "Kopi — click to show or hide"
     private var tooltipTracking: NSTrackingArea?
@@ -21,6 +23,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     init(
         toggle: @escaping () -> Void,
         open: @escaping () -> Void,
+        togglePause: @escaping () -> Void,
         clearHistory: @escaping () -> Void,
         openSettings: @escaping () -> Void,
         quit: @escaping () -> Void
@@ -28,6 +31,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.toggle = toggle
         self.open = open
+        self.togglePause = togglePause
         self.clearHistory = clearHistory
         self.openSettings = openSettings
         self.quit = quit
@@ -58,7 +62,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func update(captureState: ClipboardCaptureState, hotkey: HotkeyDefinition?) {
         self.hotkey = hotkey
+        isPaused = captureState == .paused(.captureDisabled)
         statusItem.button?.image = Self.symbol("doc.on.clipboard")
+        // A dimmed mark shows at a glance that copies are not being saved.
+        statusItem.button?.appearsDisabled = isPaused
         tooltipText = Self.tooltip(for: captureState)
     }
 
@@ -115,6 +122,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let pauseItem = NSMenuItem(title: isPaused ? "Resume Saving Copies" : "Pause Saving Copies", action: #selector(togglePauseSelected), keyEquivalent: "")
+        pauseItem.target = self
+        menu.addItem(pauseItem)
+
         let clearItem = NSMenuItem(title: "Clear History…", action: #selector(clearHistorySelected), keyEquivalent: "")
         clearItem.target = self
         menu.addItem(clearItem)
@@ -153,12 +164,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return image
     }
 
-    /// The tooltip only reports a capture loop that needs the user's attention.
+    /// The tooltip only reports a capture loop that is not saving copies.
     private static func tooltip(for state: ClipboardCaptureState) -> String {
         switch state {
-        case .running, .idle, .paused(.captureDisabled):
+        case .running, .idle:
             return "Kopi — click to show or hide"
-        case .paused(.systemSleep), .blocked:
+        case .paused, .blocked:
             return "Kopi — \(state.displayName)"
         }
     }
@@ -175,6 +186,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: - Actions
 
     @objc private func openSelected() { open() }
+    @objc private func togglePauseSelected() { togglePause() }
     @objc private func clearHistorySelected() { clearHistory() }
     @objc private func openSettingsSelected() { openSettings() }
     @objc private func quitSelected() { quit() }

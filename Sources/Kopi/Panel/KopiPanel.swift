@@ -6,6 +6,11 @@ import KopiCore
 ///
 /// A borderless panel cannot become key by default, and the panel has to take the
 /// keyboard so typing and the shortcuts work as soon as it opens.
+///
+/// It takes the keyboard without making Kopi the active application. Activating used to
+/// push the application in front aside, which could take its place back while the panel was
+/// still opening; the panel then stayed without a keyboard, and the next request to open
+/// it closed it instead.
 final class KopiPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -20,7 +25,7 @@ final class KopiPanel: NSPanel {
     static func make() -> KopiPanel {
         let panel = KopiPanel(
             contentRect: .zero,
-            styleMask: [.borderless, .fullSizeContentView],
+            styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -37,6 +42,12 @@ final class KopiPanel: NSPanel {
         panel.ignoresMouseEvents = false
         return panel
     }
+
+    /// Shows the panel above whatever is in front, and gives it the keyboard.
+    func present() {
+        orderFrontRegardless()
+        makeKey()
+    }
 }
 
 /// Transient message shown near the top of the display, for example after a paste that
@@ -45,10 +56,11 @@ final class KopiPanel: NSPanel {
 final class PanelToastController {
     private var panel: NSPanel?
     private var hideTask: Task<Void, Never>?
+    var usesDepthEffects = true
 
     func show(_ message: String, on display: PanelDisplayGeometry) {
         let panel = ensurePanel()
-        panel.contentView = NSHostingView(rootView: PanelToastView(message: message))
+        panel.contentView = NSHostingView(rootView: PanelToastView(message: message).environment(\.kopiDepthEnabled, usesDepthEffects))
         let size = panel.contentView?.fittingSize ?? CGSize(width: 320, height: 40)
         let width = max(200, min(size.width + 4, 460))
         let height = max(38, size.height + 2)
@@ -108,8 +120,18 @@ final class NonActivatingPanel: NSPanel {
 struct PanelToastView: View {
     let message: String
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.kopiMovesInDepth) private var movesInDepth
+    @StateObject private var isDown = PanelState(false)
 
     var body: some View {
+        // It folds down from the edge it hangs under.
+        toast
+            .turned(isDown.value || !movesInDepth ? 0 : -80, axis: (x: 1, y: 0, z: 0), anchor: .top)
+            .opacity(isDown.value || !movesInDepth ? 1 : 0)
+            .onAppear { withAnimation(KopiDepth.settle) { isDown.value = true } }
+    }
+
+    private var toast: some View {
         HStack(spacing: 8) {
             Image(systemName: "doc.on.clipboard")
                 .foregroundStyle(KopiTheme.accent)

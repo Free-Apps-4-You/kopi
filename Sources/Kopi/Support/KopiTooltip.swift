@@ -6,7 +6,7 @@ import SwiftUI
 final class KopiTooltipPresenter {
     static let shared = KopiTooltipPresenter()
     static let delay: Duration = .milliseconds(100)
-    private var owner: UUID?
+    private var owner: AnyHashable?
     private var pending: Task<Void, Never>?
     private var panel: NSPanel?
     private var interactionMonitor: Any?
@@ -30,7 +30,7 @@ final class KopiTooltipPresenter {
             MainActor.assumeIsolated { self?.isMenuTracking = false }
         })
     }
-    func request(_ text: String, owner: UUID) {
+    func request(_ text: String, owner: AnyHashable) {
         guard !isMenuTracking else { return }
         pending?.cancel(); panel?.orderOut(nil); self.owner = owner
         pending = Task { [weak self] in
@@ -46,7 +46,7 @@ final class KopiTooltipPresenter {
             panel.orderFrontRegardless()
         }
     }
-    func hide(owner: UUID) {
+    func hide(owner: AnyHashable) {
         guard self.owner == owner else { return }
         pending?.cancel(); pending = nil; panel?.orderOut(nil); self.owner = nil
     }
@@ -63,12 +63,14 @@ final class KopiTooltipPresenter {
 }
 private struct KopiTooltip: ViewModifier {
     let text: String
-    @StateObject private var identity = PanelState(UUID())
+    /// Only an identity is needed. An observed object here was created, and subscribed to,
+    /// several times for every card that scrolled into view.
+    @Namespace private var identity
     func body(content: Content) -> some View {
         content.onHover { inside in
-            if inside { KopiTooltipPresenter.shared.request(text, owner: identity.value) }
-            else { KopiTooltipPresenter.shared.hide(owner: identity.value) }
-        }.onDisappear { KopiTooltipPresenter.shared.hide(owner: identity.value) }
+            if inside { KopiTooltipPresenter.shared.request(text, owner: identity) }
+            else { KopiTooltipPresenter.shared.hide(owner: identity) }
+        }.onDisappear { KopiTooltipPresenter.shared.hide(owner: identity) }
     }
 }
 extension View {

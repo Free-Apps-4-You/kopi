@@ -25,7 +25,8 @@ public struct TaskCaptureTicker: CaptureTicking {
                 await tick()
                 guard !Task.isCancelled else { break }
                 do {
-                    try await Task.sleep(for: interval)
+                    // A little slack lets macOS wake the Mac once for several timers.
+                    try await Task.sleep(for: interval, tolerance: interval / 5)
                 } catch {
                     break
                 }

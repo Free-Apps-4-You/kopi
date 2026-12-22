@@ -31,6 +31,10 @@ enum KopiMotion {
         reduceMotion ? nil : animation
     }
 
+    /// Overlays fade under reduced motion: only movement is unwelcome there, and something
+    /// that pops in and out is harder to follow than something that fades.
+    static func overlay(reduceMotion: Bool) -> Animation { reduceMotion ? .easeOut(duration: 0.15) : overlay }
+
     /// The transition to use, or no transition at all under reduced motion.
     static func transition(_ transition: AnyTransition, reduceMotion: Bool) -> AnyTransition {
         reduceMotion ? .identity : transition

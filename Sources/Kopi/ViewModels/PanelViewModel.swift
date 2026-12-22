@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import KopiCore
+import SwiftUI
 
 /// State of the panel: sections, sources, search, cards, selection, previews and
 /// editors.
@@ -17,6 +18,11 @@ final class PanelViewModel: ObservableObject {
         var isLoadingMore = false
         var hasLoaded = false
         var error: String?
+        /// What the cards were loaded for, without the page. A reload of the same question
+        /// is a refresh, which keeps as many cards as the user had scrolled through.
+        fileprivate var question: HistoryQuery?
+        /// The search these cards are the answer to. The field may be ahead of it already.
+        var searchText: String { question?.searchText ?? "" }
 
         var hasMore: Bool { items.count < totalCount }
         var isEmpty: Bool { hasLoaded && items.isEmpty && error == nil && !isLoading }
@@ -30,6 +36,13 @@ final class PanelViewModel: ObservableObject {
         var image: CGImage?
         /// Highlight of the text when the card reads as code.
         var code: CodeHighlight?
+        /// The text on show, cut to a length that can be laid out without a pause.
+        var text = ""
+        var isTextCut = false
+
+        /// Laying out more than this at once would hold up the panel. Copying is not
+        /// affected: it always uses the stored content.
+        static let textLimit = 40_000
 
         var id: ClipboardItemID { itemID }
     }
@@ -58,13 +71,45 @@ final class PanelViewModel: ObservableObject {
         var text: String
         var richText: RichTextDocument
         var url: String
+        /// The values the editor opened with.
+        let original: Content
         var isSaving = false
         var error: String?
+
+        struct Content: Equatable {
+            var label: String
+            var text: String
+            var richText: RichTextDocument
+            var url: String
+        }
+
+        var hasContentChanges: Bool {
+            switch kind {
+            case .text, .richText: text != original.text || richText != original.richText
+            case .link: url != original.url
+            case .labelOnly: false
+            }
+        }
+
+        var hasChanges: Bool { label != original.label || hasContentChanges }
     }
 
     struct StatusMessage: Equatable {
         var text: String
         var isError: Bool
+        var offersUndo = false
+    }
+
+    struct CopyMark: Equatable {
+        let itemID: ClipboardItemID
+        /// Never zero, and different for every copy, so copying a card twice shows twice.
+        let token: Int
+    }
+
+    /// Asks the grid to bring a card into view; every request counts, even a repeated one.
+    struct ScrollRequest: Equatable {
+        let itemID: ClipboardItemID
+        let token = UUID()
     }
 
     // MARK: - Published state
@@ -114,6 +159,30 @@ final class PanelViewModel: ObservableObject {
     /// The header offers a close button while clicking outside does not dismiss the panel.
     @Published private(set) var showsCloseButton = false
     @Published private(set) var usesCompactCards = false
+    @Published private(set) var usesDepthEffects = true
+    /// The card copied a moment ago, which shows a check mark for as long.
+    @Published private(set) var copyMark: CopyMark?
+    /// The side a neighbouring card's preview turns in from.
+    private(set) var previewTurn = 0.0
+    /// The point of the panel the preview grows out of.
+    private(set) var previewOrigin: CGPoint?
+    /// The introduction for somebody who never used Kopi before.
+    @Published private(set) var showsWelcome = false
+    /// Low Power Mode is on, so costly effects are left out.
+    @Published private(set) var savesPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var powerSubscription: AnyCancellable?
+
+    /// The card a key press moved to, or the first one when the panel opens.
+    @Published private(set) var scrollRequest: ScrollRequest?
+    /// Bumped when the grid shows another list: another tab, shelf, app or search.
+    @Published private(set) var listToken = 0
+    /// Cards per row, reported by the grid, which is what up and down move by.
+    var gridColumns = 4
+    /// The last card deleted here, until undoing it is no longer offered.
+    private(set) var pendingDeletion: DeletedClipboardItem?
+    private var deletionTask: Task<Void, Never>?
+    /// How long a deletion can be undone.
+    static let undoWindow = Duration.seconds(10)
 
     /// Set by the window layer: the Notes section offers Settings for folder selection.
     var onSettingsRequested: (() -> Void)?
@@ -128,9 +197,12 @@ final class PanelViewModel: ObservableObject {
 
     private var searchTask: Task<Void, Never>?
     private var loadGenerations: [HistoryScope: Int] = [:]
+    private var latestReload: [HistoryScope: Task<Void, Never>] = [:]
     private var previewRequestID = UUID()
     private var editorRequestID = UUID()
     private var statusTask: Task<Void, Never>?
+    private var copyMarkTask: Task<Void, Never>?
+    private var copyCount = 0
     private var captureSubscription: AnyCancellable?
     private var captureSignalSubscription: AnyCancellable?
     private var settingsSubscription: AnyCancellable?
@@ -165,6 +237,20 @@ final class PanelViewModel: ObservableObject {
         self.captureState = captureStatus.state
         self.showsCloseButton = !settings.settings.dismissesOnOutsideClick
         self.usesCompactCards = settings.settings.usesCompactCards
+        self.usesDepthEffects = KopiDepth.isAllowed(bySetting: settings.settings.usesDepthEffects)
+        powerSubscription = NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.savesPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    self.usesDepthEffects = KopiDepth.isAllowed(bySetting: self.settings.settings.usesDepthEffects)
+                }
+            }
+        passwords.onCopy = { [weak self, service] password in
+            _ = try await service.copyConfidentialToPasteboard(password)
+            self?.showStatus("Password copied. It leaves the clipboard in 45 seconds")
+        }
         passwords.onRequestCancel = { [weak self] in self?.requestLeavingEditor {} }
         settingsSubscription = settings.$settings
             .removeDuplicates()
@@ -172,6 +258,7 @@ final class PanelViewModel: ObservableObject {
                 MainActor.assumeIsolated {
                     self?.showsCloseButton = !updated.dismissesOnOutsideClick
                     self?.usesCompactCards = updated.usesCompactCards
+                    self?.usesDepthEffects = KopiDepth.isAllowed(bySetting: updated.usesDepthEffects)
                 }
             }
         captureSubscription = captureStatus.$state
@@ -260,6 +347,11 @@ final class PanelViewModel: ObservableObject {
             action()
             return
         }
+        if let editor, !editor.hasChanges, pendingNewItemID != editor.itemID {
+            closeEditor()
+            action()
+            return
+        }
         if let draft = passwords.draft, !draft.hasChanges {
             passwords.discardDraft()
             action()
@@ -283,6 +375,30 @@ final class PanelViewModel: ObservableObject {
         let action = pendingNavigation; pendingNavigation = nil; showsSavePrompt = false
         action?()
     }
+    // MARK: - Welcome
+
+    /// Introduces Kopi to a new user, and reports whether it did. Whoever has cards already
+    /// knows it.
+    func welcomeIfNew() async -> Bool {
+        guard !settings.settings.hasSeenWelcome else { return false }
+        guard (try? await store.count()) == 0 else {
+            settings.update { $0.hasSeenWelcome = true }
+            return false
+        }
+        showsWelcome = true
+        return true
+    }
+
+    func dismissWelcome() {
+        guard showsWelcome else { return }
+        showsWelcome = false
+        settings.update { $0.hasSeenWelcome = true }
+    }
+
+    var welcomeHotkey: HotkeyDefinition? { settings.settings.activeHotkey }
+    var welcomeRadialTrigger: RadialTrigger? { settings.settings.radialEnabled ? settings.settings.radialTrigger : nil }
+    var welcomeHoverIsOn: Bool { settings.settings.hoverReveal.isEnabled }
+
     func goHome() {
         requestLeavingEditor { [weak self] in
             guard let self else { return }
@@ -325,10 +441,16 @@ final class PanelViewModel: ObservableObject {
         notes.setVisible(section == .notes)
         passwords.setVisible(section == .passwords)
         if section == .passwords { Task { await passwords.activate() } }
+        if captureState.block != nil {
+            // Access may have been allowed in System Settings since. If it was not, the
+            // next read is refused and the block returns.
+            Task { [service] in await service.clearAccessBlock() }
+        }
         if section == .notes {
             Task { await notes.activate() }
-        } else if !currentPage.hasLoaded && !currentPage.isLoading {
-            Task { await reload(listScope) }
+        } else if section.showsClipboardCards {
+            if let first = currentPage.items.first { scrollRequest = ScrollRequest(itemID: first.id) }
+            if !currentPage.hasLoaded, !currentPage.isLoading { Task { await reload(listScope) } }
         }
     }
 
@@ -368,9 +490,20 @@ final class PanelViewModel: ObservableObject {
         closeOverlays()
         clearSearchText()
         expandedItemID = nil
+        // The next opening starts at the top, with a page that is quick to show.
+        for scope in [HistoryScope.allClipboard, .pinned, .collection] where page(for: scope).items.count > HistoryPage.defaultLimit {
+            update(scope) { $0.items.removeLast($0.items.count - HistoryPage.defaultLimit) }
+        }
+        // Cards found by a search are not what an empty search field stands for.
+        if section.showsClipboardCards, currentPage.question != question(for: listScope) {
+            update(listScope) { $0 = Page() }
+            pendingCaptureReload = true
+        }
         selection = currentPage.items.first?.id
-        Task { await search.cancel() }
-        startCaptureReloadIfPending()
+        Task { [search] in
+            await search.cancel()
+            startCaptureReloadIfPending()
+        }
     }
 
     func setSection(_ section: PanelSection) {
@@ -445,6 +578,12 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
+    /// Cards changed without the user doing anything here, for example because their
+    /// retention period ended.
+    func historyDidChange() {
+        handleCaptureSignal()
+    }
+
     /// Loads the cards the panel would show, so the next open can be immediate.
     func warmUp() async {
         guard section.showsClipboardCards else { return }
@@ -486,6 +625,34 @@ final class PanelViewModel: ObservableObject {
         selection = itemID
     }
 
+    /// Moves the selection with the arrow keys. In a preview, the neighbouring card is
+    /// previewed instead.
+    func moveSelection(_ direction: GridDirection) {
+        let cards = visibleCards
+        let current = selection.flatMap { selected in cards.firstIndex { $0.id == selected } }
+        guard let index = direction.destination(from: current, count: cards.count, columns: gridColumns),
+              cards[index].id != selection else { return }
+        let itemID = cards[index].id
+        selection = itemID
+        scrollRequest = ScrollRequest(itemID: itemID)
+        if presentation == .preview {
+            previewTurn = direction == .left || direction == .up ? -1 : 1
+            Task { await openPreview(itemID) }
+        }
+    }
+
+    /// Marks a card as just copied, for a moment.
+    func markCopied(_ itemID: ClipboardItemID) {
+        copyCount += 1
+        copyMark = CopyMark(itemID: itemID, token: copyCount)
+        copyMarkTask?.cancel()
+        copyMarkTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1100))
+            guard !Task.isCancelled else { return }
+            self?.copyMark = nil
+        }
+    }
+
     func isExpanded(_ itemID: ClipboardItemID) -> Bool {
         expandedItemID == itemID
     }
@@ -497,14 +664,25 @@ final class PanelViewModel: ObservableObject {
 
     // MARK: - Loading
 
+    /// Reloads the cards on show first, then the shelves behind them that were loaded.
     func reloadAll() async {
-        await reload(.allClipboard)
-        await reload(.pinned)
-        await reload(.collection)
+        await reload(listScope)
+        for scope in [HistoryScope.allClipboard, .pinned, .collection] where scope != listScope && page(for: scope).hasLoaded {
+            await load(scope: scope, reset: true, refreshesApplications: false)
+        }
     }
 
+    /// Returns once the scope is up to date. A reload that is replaced by a newer one
+    /// waits for that one instead of returning before there is anything to see.
     func reload(_ scope: HistoryScope) async {
-        await load(scope: scope, reset: true)
+        var awaited = Task { await load(scope: scope, reset: true) }
+        latestReload[scope] = awaited
+        while true {
+            await awaited.value
+            guard let latest = latestReload[scope], latest != awaited else { break }
+            awaited = latest
+        }
+        latestReload[scope] = nil
     }
 
     func loadMoreIfNeeded(_ item: ClipboardItemSummary) {
@@ -515,32 +693,38 @@ final class PanelViewModel: ObservableObject {
         Task { await load(scope: scope, reset: false) }
     }
 
-    private func load(scope: HistoryScope, reset: Bool, debounce: Bool = false) async {
+    private func load(scope: HistoryScope, reset: Bool, debounce: Bool = false, refreshesApplications: Bool = true) async {
         guard !Task.isCancelled else { return }
         let existing = page(for: scope)
-        guard let query = makeQuery(scope: scope, offset: reset ? 0 : existing.items.count) else { return }
+        guard let question = question(for: scope) else { return }
         if !reset, existing.isLoadingMore { return }
+        let isRefresh = reset && existing.question == question
+        let depth = isRefresh ? max(HistoryPage.defaultLimit, existing.items.count) : HistoryPage.defaultLimit
+        var query = question
+        query.page = HistoryPage(offset: reset ? 0 : existing.items.count, limit: depth)
         let generation = (loadGenerations[scope] ?? 0) + 1
         loadGenerations[scope] = generation
         defer {
-            if loadGenerations[scope] == generation {
+            if loadGenerations[scope] == generation, page(for: scope).isLoading || page(for: scope).isLoadingMore {
                 update(scope) {
                     $0.isLoading = false
                     $0.isLoadingMore = false
                 }
             }
         }
-        if reset {
+        // Every published change redraws the grid, so a refresh in place announces nothing
+        // until there is something new to show.
+        if !reset {
+            update(scope) { $0.isLoadingMore = true }
+        } else if !existing.hasLoaded || existing.error != nil {
             update(scope) {
                 $0.isLoading = true
                 $0.error = nil
             }
-        } else {
-            update(scope) { $0.isLoadingMore = true }
         }
 
         do {
-            let result: HistoryPageResult
+            var result: HistoryPageResult
             if section.showsClipboardCards, scope == listScope {
                 let delivery = try await search.search(query, debounce: debounce)
                 guard !delivery.isSuperseded, let page = delivery.page else { return }
@@ -549,9 +733,18 @@ final class PanelViewModel: ObservableObject {
                 // Refreshing a hidden shelf must not supersede the visible tab's search.
                 result = try await store.page(query)
             }
+            // The store limits one answer, so a very deep list is refreshed in parts.
+            while reset, result.items.count < depth, result.hasMore, !Task.isCancelled {
+                query.page = HistoryPage(offset: result.items.count, limit: depth - result.items.count)
+                let next = try await store.page(query)
+                guard !next.items.isEmpty else { break }
+                result = HistoryPageResult(items: result.items + next.items, totalCount: next.totalCount,
+                                           page: result.page, searchMode: next.searchMode)
+            }
             guard !Task.isCancelled, loadGenerations[scope] == generation else { return }
-            apply(result, scope: scope, reset: reset)
-            if reset, let applications = try? await store.sourceApplications() {
+            apply(result, scope: scope, reset: reset, question: question)
+            if reset, refreshesApplications, let applications = try? await store.sourceApplications(),
+               applications != sourceApplications {
                 sourceApplications = applications
             }
         } catch {
@@ -566,21 +759,36 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
-    private func apply(_ result: HistoryPageResult, scope: HistoryScope, reset: Bool) {
+    private func apply(_ result: HistoryPageResult, scope: HistoryScope, reset: Bool, question: HistoryQuery) {
+        let current = page(for: scope)
         let merged: [ClipboardItemSummary]
         if reset {
             merged = result.items
         } else {
-            let known = Set(page(for: scope).items.map(\.id))
-            merged = page(for: scope).items + result.items.filter { !known.contains($0.id) }
+            let known = Set(current.items.map(\.id))
+            merged = current.items + result.items.filter { !known.contains($0.id) }
         }
-        update(scope) { page in
-            page.items = merged
-            page.totalCount = result.totalCount
-            page.isLoading = false
-            page.isLoadingMore = false
-            page.hasLoaded = true
-            page.error = nil
+        if reset, scope == listScope, current.question != question { listToken += 1 }
+        if !current.hasLoaded || current.isLoading || current.isLoadingMore || current.error != nil
+            || current.question != question || current.totalCount != result.totalCount || current.items != merged {
+            let change = { [self] in
+                update(scope) { page in
+                    page.items = merged
+                    page.totalCount = result.totalCount
+                    page.isLoading = false
+                    page.isLoadingMore = false
+                    page.hasLoaded = true
+                    page.error = nil
+                    page.question = question
+                }
+            }
+            if reset, isOpen, current.hasLoaded, current.question == question,
+               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+               Self.isSmallChange(from: current.items, to: merged) {
+                withAnimation(KopiMotion.expansion, change)
+            } else {
+                change()
+            }
         }
         reconcileSelection(scope: scope, items: merged)
         if let expanded = expandedItemID, !merged.contains(where: { $0.id == expanded }) {
@@ -588,17 +796,21 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
+    /// Whether the same list only gained, lost or moved a card or two. That is worth
+    /// watching happen; a different list is simply shown.
+    static func isSmallChange(from old: [ClipboardItemSummary], to new: [ClipboardItemSummary]) -> Bool {
+        guard !old.isEmpty, !new.isEmpty, abs(old.count - new.count) <= 2 else { return false }
+        let before = Set(old.map(\.id))
+        return new.count { !before.contains($0.id) } <= 2
+    }
+
     /// The selection always names a card of the page on show. A hidden page settles
     /// its card while the panel is away, so opening never moves the ring; the newest
     /// card is the one waiting for Return.
     private func reconcileSelection(scope: HistoryScope, items: [ClipboardItemSummary]) {
         guard section.showsClipboardCards, scope == listScope else { return }
-        if !isOpen {
-            selection = items.first?.id
-            return
-        }
-        if let selected = selection, items.contains(where: { $0.id == selected }) { return }
-        selection = items.first?.id
+        if isOpen, let selected = selection, items.contains(where: { $0.id == selected }) { return }
+        if selection != items.first?.id { selection = items.first?.id }
     }
 
     private func scheduleSearch() {
@@ -612,13 +824,10 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
-    private func makeQuery(scope: HistoryScope, offset: Int) -> HistoryQuery? {
-        let selection = PanelSelection(section: section, source: PanelSource(scope: scope))
-        return selection.query(
-            text: queryText,
-            page: HistoryPage(offset: offset, limit: HistoryPage.defaultLimit),
-            sourceAppBundleIdentifier: sourceAppBundleIdentifier
-        )
+    /// What the grid of a scope currently asks for, whatever page of it.
+    private func question(for scope: HistoryScope) -> HistoryQuery? {
+        PanelSelection(section: section, source: PanelSource(scope: scope))
+            .query(text: queryText, sourceAppBundleIdentifier: sourceAppBundleIdentifier)
     }
 
     private func clearSearchText() {
@@ -648,7 +857,8 @@ final class PanelViewModel: ObservableObject {
 
     func togglePin(_ itemID: ClipboardItemID) async {
         guard !busyItems.contains(itemID) else { return }
-        guard let summary = summary(for: itemID) else { return }
+        // A previewed card may not be on a loaded page.
+        guard let summary = summary(for: itemID) ?? preview?.detail.flatMap({ $0.id == itemID ? $0.summary : nil }) else { return }
         guard !summary.isCollection else {
             showStatus("Collected cards are kept already")
             return
@@ -658,6 +868,7 @@ final class PanelViewModel: ObservableObject {
         let pinning = !summary.isPinned
         do {
             _ = try await store.setPinned(pinning, for: itemID)
+            await refreshPreviewDetail(of: itemID)
             await reloadAll()
             showStatus(pinning ? "Pinned" : "Unpinned")
         } catch {
@@ -665,15 +876,130 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
+    /// Keeps an open preview in step with a change made to its card.
+    private func refreshPreviewDetail(of itemID: ClipboardItemID) async {
+        guard preview?.itemID == itemID, let detail = try? await store.detail(for: itemID),
+              preview?.itemID == itemID, preview?.detail != nil else { return }
+        preview?.detail = detail
+    }
+
+    /// Deletes a card. It can be brought back for a moment, from the footer or with ⌘Z.
     func delete(_ itemID: ClipboardItemID) async {
         do {
-            _ = try await store.delete(itemID)
-            previews.invalidate(itemID)
-            if selection == itemID { selection = nil }
+            await finishPendingDeletion()
+            let deleted = try await store.deleteKeepingUndo(itemID)
+            if preview?.itemID == itemID { closePreview() }
+            selectNeighbour(of: itemID)
             await reloadAll()
-            showStatus("Deleted")
+            // The card is still folding away, and undoing brings it back, so its picture is
+            // only let go once the deletion is final.
+            guard let deleted else {
+                previews.invalidate(itemID)
+                return
+            }
+            pendingDeletion = deleted
+            deletionTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.undoWindow)
+                guard !Task.isCancelled else { return }
+                await self?.finishPendingDeletion()
+            }
+            showStatus("Deleted", offersUndo: true, duration: Self.undoWindow)
         } catch {
             report(error: error)
+        }
+    }
+
+    /// The card that takes the deleted one's place, so several can be removed in a row.
+    private func selectNeighbour(of itemID: ClipboardItemID) {
+        guard selection == itemID else { return }
+        let cards = visibleCards
+        guard let index = cards.firstIndex(where: { $0.id == itemID }) else { selection = nil; return }
+        selection = index + 1 < cards.count ? cards[index + 1].id : (index > 0 ? cards[index - 1].id : nil)
+    }
+
+    func undoDeletion() async {
+        guard let deleted = pendingDeletion else { return }
+        pendingDeletion = nil
+        deletionTask?.cancel()
+        do {
+            try await store.restore(deleted)
+            await reloadAll()
+            if visibleCards.contains(where: { $0.id == deleted.itemID }) {
+                selection = deleted.itemID
+                scrollRequest = ScrollRequest(itemID: deleted.itemID)
+            }
+            showStatus("Restored")
+        } catch {
+            await store.finishDeletion(deleted)
+            report(error: error)
+        }
+    }
+
+    /// Makes the last deletion final, which also happens when Kopi quits.
+    func finishPendingDeletion() async {
+        guard let deleted = pendingDeletion else { return }
+        pendingDeletion = nil
+        deletionTask?.cancel()
+        if statusMessage?.offersUndo == true { statusMessage = nil }
+        previews.invalidate(deleted.itemID)
+        await store.finishDeletion(deleted)
+    }
+
+    // MARK: - Copying variations and opening
+
+    /// Copies only the text of a card, optionally changed on the way.
+    func copyPlainText(_ itemID: ClipboardItemID, transform: TextTransform? = nil) async {
+        do {
+            _ = try await service.copyPlainTextToPasteboard(of: itemID, transform: transform)
+            selection = itemID
+            markCopied(itemID)
+            showStatus(transform.map { "Copied: \($0.displayName)" } ?? "Copied as plain text")
+        } catch {
+            report(error: error)
+        }
+    }
+
+    /// Reads the text in an image card and copies it.
+    func copyTextInImage(_ itemID: ClipboardItemID) async {
+        guard !busyItems.contains(itemID) else { return }
+        busyItems.insert(itemID)
+        defer { busyItems.remove(itemID) }
+        do {
+            guard let asset = try await store.detail(for: itemID)?.representations.first(where: { $0.kind.isImage })?.asset else {
+                throw ClipboardServiceError.nothingToWrite(itemID)
+            }
+            // Only a wait that is worth explaining is explained.
+            let notice = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                self?.showStatus("Reading the text… The first time can take half a minute", duration: .seconds(60))
+            }
+            defer { notice.cancel() }
+            let text = try await ImageTextRecognizer.text(inImageAt: assetFileURL(for: asset))
+            guard !text.isEmpty else {
+                showStatus("No text found in this image")
+                return
+            }
+            _ = try await service.copyPlainTextToPasteboard(text)
+            showStatus("Text in image copied")
+        } catch {
+            report(error: error)
+        }
+    }
+
+    /// What opening a card opens: the address of a link, or the files of a file card.
+    func openTargets(of itemID: ClipboardItemID) async -> [URL] {
+        guard let detail = try? await store.detail(for: itemID) else { return [] }
+        switch detail.summary.kind {
+        case .link:
+            // Only web and mail addresses: a copied link must not be able to launch
+            // anything else.
+            let scheme = detail.summary.primaryURL?.scheme?.lowercased() ?? ""
+            return ["http", "https", "mailto"].contains(scheme) ? [detail.summary.primaryURL].compactMap { $0 } : []
+        case .files:
+            return detail.fileReferences.filter(\.isOriginalAvailable).map(\.url)
+        case .text, .richText, .image:
+            return []
         }
     }
 
@@ -846,10 +1172,11 @@ final class PanelViewModel: ObservableObject {
                     PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: url.absoluteString)
                 ])])
             } else if draft.richText.hasFormatting {
+                let document = RichTextCoding.completed(draft.richText)
                 snapshot = PasteboardSnapshot(changeCount: 0, items: [PasteboardItemSnapshot(flavours: [
-                    PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: draft.richText.plainText),
-                    PasteboardFlavour(type: ClipboardRepresentationKind.html.pasteboardType, string: draft.richText.html()),
-                    PasteboardFlavour(type: ClipboardRepresentationKind.rtf.pasteboardType, data: draft.richText.rtf())
+                    PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: document.plainText),
+                    PasteboardFlavour(type: ClipboardRepresentationKind.html.pasteboardType, string: document.html()),
+                    PasteboardFlavour(type: ClipboardRepresentationKind.rtf.pasteboardType, data: document.rtf())
                 ])])
             } else {
                 snapshot = NewItemImport.text(draft.text, detectsLinks: false)
@@ -896,6 +1223,7 @@ final class PanelViewModel: ObservableObject {
             await reload(.collection)
             showStatus(Self.collectionStatus(created: result.didCreateItem ? 1 : 0, collapsed: result.didCreateItem ? 0 : 1))
         } catch {
+            await reload(listScope)
             report(error: error)
         }
     }
@@ -941,9 +1269,12 @@ final class PanelViewModel: ObservableObject {
                 }
             }
         } catch {
+            await reload(listScope)
             report(error: error)
             return
         }
+        // A drop on the Collection chip arrives while other cards are on show.
+        if listScope != .collection { await reload(listScope) }
         await reload(.collection)
         showStatus(Self.collectionStatus(created: created, collapsed: collapsed))
     }
@@ -967,11 +1298,13 @@ final class PanelViewModel: ObservableObject {
 
     // MARK: - Previews
 
-    func openPreview(_ itemID: ClipboardItemID) async {
+    /// - Parameter origin: Where in the panel it was asked for, when a card was clicked.
+    func openPreview(_ itemID: ClipboardItemID, from origin: CGPoint? = nil) async {
         if hasActiveEditor {
-            requestLeavingEditor { [weak self] in Task { await self?.openPreview(itemID) } }
+            requestLeavingEditor { [weak self] in Task { await self?.openPreview(itemID, from: origin) } }
             return
         }
+        previewOrigin = origin
         closeEditor()
         let requestID = UUID()
         previewRequestID = requestID
@@ -980,17 +1313,24 @@ final class PanelViewModel: ObservableObject {
             card = (try? await store.summary(for: itemID)) ?? nil
         }
         guard previewRequestID == requestID, let summary = card else { return }
-        preview = PreviewState(itemID: itemID)
-        presentation = .preview
+        // Read before anything is shown: it takes a millisecond, and the preview then opens
+        // at its final size instead of changing it halfway through its entrance.
         let detail = try? await store.detail(for: itemID)
         guard previewRequestID == requestID else { return }
+        // Return and the arrow keys act on the card that is being looked at.
+        if visibleCards.contains(where: { $0.id == itemID }) { selection = itemID }
+        preview = PreviewState(itemID: itemID)
+        presentation = .preview
+        let text = detail?.plainText ?? summary.excerpt
         if let detail {
+            let shown = text.prefix(PreviewState.textLimit)
+            preview?.text = String(shown)
+            preview?.isTextCut = shown.endIndex < text.endIndex
             preview?.detail = detail
         } else {
             preview?.error = "The card could not be loaded."
         }
         if summary.kind == .text {
-            let text = preview?.detail?.plainText ?? summary.excerpt
             let code = await previews.codeHighlight(for: summary, text: text)
             guard previewRequestID == requestID else { return }
             preview?.code = code
@@ -1061,6 +1401,10 @@ final class PanelViewModel: ObservableObject {
 
         do {
             try validateNewItem(editor)
+            guard editor.hasChanges else {
+                closeEditor()
+                return
+            }
             let edit = try makeEdit(from: editor)
             _ = try await store.edit(edit, for: editor.itemID)
             previews.invalidate(editor.itemID)
@@ -1107,14 +1451,21 @@ final class PanelViewModel: ObservableObject {
     private func makeEditor(from detail: ClipboardItemDetail) -> EditorState {
         let summary = detail.summary
         let editableText = detail.editableText ?? ""
-        return EditorState(
-            itemID: summary.id,
-            kind: editorKind(for: summary.kind),
-            summary: summary,
+        let content = EditorState.Content(
             label: summary.label ?? "",
             text: editableText,
             richText: storedRichText(of: detail) ?? RichTextDocument(plainText: editableText),
             url: summary.primaryURL?.absoluteString ?? ""
+        )
+        return EditorState(
+            itemID: summary.id,
+            kind: editorKind(for: summary.kind),
+            summary: summary,
+            label: content.label,
+            text: content.text,
+            richText: content.richText,
+            url: content.url,
+            original: content
         )
     }
 
@@ -1139,14 +1490,16 @@ final class PanelViewModel: ObservableObject {
 
     private func makeEdit(from editor: EditorState) throws -> ClipboardItemEdit {
         let label = editor.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Renaming a card leaves its content exactly as it was copied.
+        guard editor.hasContentChanges else { return .label(label) }
         switch editor.kind {
         case .text:
             if editor.richText.hasFormatting {
-                return ClipboardItemEdit(label: label, richText: editor.richText)
+                return ClipboardItemEdit(label: label, richText: RichTextCoding.completed(editor.richText))
             }
             return .text(editor.text, label: label)
         case .richText:
-            return ClipboardItemEdit(label: label, richText: editor.richText)
+            return ClipboardItemEdit(label: label, richText: RichTextCoding.completed(editor.richText))
         case .link:
             guard let url = LinkInput.normalizedURL(from: editor.url) else {
                 throw EditorValidation.invalidURL
@@ -1159,11 +1512,11 @@ final class PanelViewModel: ObservableObject {
 
     // MARK: - Status
 
-    func showStatus(_ text: String, isError: Bool = false) {
-        statusMessage = StatusMessage(text: text, isError: isError)
+    func showStatus(_ text: String, isError: Bool = false, offersUndo: Bool = false, duration: Duration = .seconds(4)) {
+        statusMessage = StatusMessage(text: text, isError: isError, offersUndo: offersUndo)
         statusTask?.cancel()
         statusTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.statusMessage = nil
         }

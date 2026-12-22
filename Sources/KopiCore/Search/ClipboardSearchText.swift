@@ -2,9 +2,9 @@ import Foundation
 
 /// Builds the text Kopi searches and the patterns it searches with.
 ///
-/// Folded text (lowercased, Unicode aware) is what is stored and matched, so the
-/// FTS5 trigram index and the fallback scan agree on case insensitivity for every
-/// script, not just ASCII.
+/// Folded text (lowercased, without accents, in one Unicode composition) is what is
+/// stored and matched, so the FTS5 trigram index and the fallback scan agree for every
+/// script, not just ASCII, and "resume" finds "Résumé" however its accents are encoded.
 public enum ClipboardSearchText {
     /// Longest searchable text stored per item, so a pathological clip cannot
     /// bloat the index.
@@ -16,7 +16,17 @@ public enum ClipboardSearchText {
     public static let fullTextIndexMinimumLength = 3
 
     public static func folded(_ text: String) -> String {
-        text.lowercased()
+        let lowered = text.lowercased()
+        // Plain ASCII is the common case and has nothing to compose or strip.
+        guard !lowered.utf8.allSatisfy({ $0 < 0x80 }) else { return lowered }
+        var scalars = String.UnicodeScalarView()
+        // Only the general combining accents are dropped. Marks that change the letter
+        // itself, such as Japanese voicing or Indic vowel signs, are kept.
+        for scalar in lowered.decomposedStringWithCanonicalMapping.unicodeScalars
+        where !(0x300...0x36F).contains(scalar.value) {
+            scalars.append(scalar)
+        }
+        return String(scalars).precomposedStringWithCanonicalMapping
     }
 
     /// Whether a query is long enough for the trigram index.
@@ -43,9 +53,11 @@ public enum ClipboardSearchText {
     public static func searchText(text: String?, url: URL?, label: String?, fileNames: [String]) -> String {
         var components: [String] = []
         if let text {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Cut first, so a very large copy is never scanned or duplicated in full.
+            let trimmed = text.drop(while: \.isWhitespace).prefix(indexedCharacterLimit)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                components.append(String(trimmed.prefix(indexedCharacterLimit)))
+                components.append(trimmed)
             }
         }
         if let url, !url.absoluteString.isEmpty {
@@ -63,16 +75,21 @@ public enum ClipboardSearchText {
     /// Card excerpt: collapsed whitespace, trimmed, truncated.
     public static func excerpt(from text: String, limit: Int = excerptCharacterLimit) -> String {
         var collapsed = String()
-        collapsed.reserveCapacity(min(text.count, limit + 16))
+        collapsed.reserveCapacity(limit + 16)
+        var length = 0
         var previousWasWhitespace = false
         for character in text.prefix(indexedCharacterLimit) {
+            // One character past the limit is enough to know the text is cut.
+            if length > limit + 1 { break }
             if character.isWhitespace {
                 if !previousWasWhitespace, !collapsed.isEmpty {
                     collapsed.append(" ")
+                    length += 1
                 }
                 previousWasWhitespace = true
             } else {
                 collapsed.append(character)
+                length += 1
                 previousWasWhitespace = false
             }
         }

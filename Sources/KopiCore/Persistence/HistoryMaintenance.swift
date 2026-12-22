@@ -23,7 +23,9 @@ public actor HistoryMaintenance {
         loop != nil
     }
 
-    public func start(interval: Duration? = nil) {
+    /// - Parameter onRemoval: Called after a pass that removed cards, so whatever shows
+    ///   them can catch up.
+    public func start(interval: Duration? = nil, onRemoval: (@Sendable () async -> Void)? = nil) {
         guard loop == nil else { return }
         let period = interval ?? self.interval
         let store = self.store
@@ -35,7 +37,8 @@ public actor HistoryMaintenance {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                _ = try? await store.runCleanup(trigger: .periodic)
+                let report = try? await store.runCleanup(trigger: .periodic)
+                if let report, report.removedItemCount > 0 { await onRemoval?() }
             }
         }
     }

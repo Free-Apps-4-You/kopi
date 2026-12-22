@@ -19,6 +19,12 @@ func userFacingDescription(_ error: any Error) -> String {
         switch error {
         case .nothingToWrite: return "That card has no content Kopi can copy."
         case .clipboardChanged: return "The clipboard changed while Kopi was reading it. Try again."
+        case .originalMissing: return "The original file was moved or deleted. Pin file cards to keep a copy."
+        }
+    case let error as TextTransformError:
+        switch error {
+        case .notJSON: return "That card does not contain valid JSON."
+        case .notURLEncoded: return "That card is not URL-encoded text."
         }
     case let error as AssetStoreError:
         switch error {

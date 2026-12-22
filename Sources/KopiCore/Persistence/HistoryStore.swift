@@ -36,7 +36,7 @@ public actor HistoryStore {
     public nonisolated let path: String
     public nonisolated let assetStore: AssetStore
 
-    private let pool: DatabasePool
+    let pool: DatabasePool
 
     public init(
         path: String,
@@ -165,16 +165,13 @@ public actor HistoryStore {
     public func clearHistory(now: Date = Date()) async throws -> HistoryCleanupReport {
         let result = try await pool.write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
             let retention = try Self.retentionValue(db)
-            let expired = try ClipItemSummaryRow.fetchAll(
-                db,
-                sql: ClipItemSummaryRow.summarySelect + " WHERE i.is_pinned = 0 AND i.is_collection = 0"
-            )
-            let garbage = try Self.deleteItems(db, itemIDs: expired.map { ClipboardItemID(rawValue: $0.id) })
+            let expired = try Self.itemIDs(db, where: "is_pinned = 0 AND is_collection = 0")
+            let garbage = try Self.deleteItems(db, itemIDs: expired)
             let report = HistoryCleanupReport(
                 trigger: .clearHistory,
                 retention: retention,
                 cutoff: retention.expirationCutoff(now: now),
-                removedItemIDs: expired.map { ClipboardItemID(rawValue: $0.id) },
+                removedItemIDs: expired,
                 removedAssetIDs: garbage.assetIDs
             )
             return (report, garbage)
@@ -190,16 +187,38 @@ public actor HistoryStore {
     ///
     /// Identical content collapses, but formatting differences produce distinct
     /// cards; a card the user edited is never collapsed into, and collapsing never
-    /// changes pin state. Only an external copy moves the retention clock. A capture
-    /// bound for the collection shelf only collapses onto collected cards, so
-    /// collecting never has to touch a history card; a fresh copy of collected content
-    /// still collapses onto the collected card rather than storing it twice.
+    /// changes pin state. Only an external copy moves the retention clock. The collection
+    /// shelf and history are separate: each only collapses onto cards of its own, so
+    /// collecting never touches a history card, and a fresh copy of collected content is
+    /// a recent copy like any other.
     @discardableResult
     public func insert(_ insertion: ClipboardItemInsertion) async throws -> HistoryInsertionResult {
-        if let error = insertion.validationError { throw error }
-        return try await pool.write { db in
-            try Self.insertItem(db, insertion)
+        do {
+            if let error = insertion.validationError { throw error }
+            let result = try await pool.write { db in
+                try Self.insertItem(db, insertion)
+            }
+            await settleAssets(of: insertion, stored: result.didCreateItem)
+            return result
+        } catch {
+            await settleAssets(of: insertion, stored: false)
+            throw error
         }
+    }
+
+    /// Lets go of a prepared capture that will not be stored, because the clipboard had
+    /// already moved on, along with any file that was imported only for it.
+    public func discard(_ insertion: ClipboardItemInsertion) async {
+        await settleAssets(of: insertion, stored: false)
+    }
+
+    /// Ends the leases a capture's files were imported under. Files no card ended up
+    /// referring to, for example after collapsing onto an older card, are removed.
+    private func settleAssets(of insertion: ClipboardItemInsertion, stored: Bool) async {
+        let paths = insertion.assets.map(\.relativePath)
+        guard !paths.isEmpty else { return }
+        paths.forEach(assetStore.release)
+        if !stored { await removeOrphanedFiles(paths) }
     }
 
     // MARK: - Editing
@@ -222,8 +241,9 @@ public actor HistoryStore {
             var fileReferences = try Self.fileReferences(db, itemID: itemID)
             var text = representations.first { $0.kind == .plainText }?.text
             var url = row.primaryURL.flatMap { URL(string: $0) }
+            let label = edit.label.map { $0.isEmpty ? nil : $0 } ?? row.label
 
-            if edit.changesContent || (kind == .link && edit.label != nil) {
+            if edit.changesContent {
                 guard kind.supportsContentEditing else {
                     throw HistoryStoreError.contentNotEditable(kind)
                 }
@@ -232,21 +252,19 @@ public actor HistoryStore {
                 }
                 if let resolved = edit.resolvedPlainText {
                     text = resolved
-                } else if kind == .link, let label = edit.label, !label.isEmpty {
-                    text = label
-                } else if text == nil {
+                } else if kind == .link, Self.plainTextFollowsAddress(text, of: row) {
                     text = url?.absoluteString
                 }
                 representations = Self.rebuiltRepresentations(
                     kind: kind,
                     text: text ?? "",
                     url: url,
+                    linkTitle: label,
                     richText: edit.richText
                 )
                 fileReferences = []
             }
 
-            let label = edit.label.map { $0.isEmpty ? nil : $0 } ?? row.label
             let fileNames = fileReferences.map(\.displayName)
             let searchText = ClipboardSearchText.searchText(
                 text: text,
@@ -261,7 +279,7 @@ public actor HistoryStore {
                 fileReferences: fileReferences
             )
             let excerpt = ClipboardSearchText.excerpt(
-                from: text ?? fileNames.joined(separator: ", ")
+                from: text ?? (fileNames.isEmpty ? label ?? "" : fileNames.joined(separator: ", "))
             )
 
             try db.execute(
@@ -322,13 +340,22 @@ public actor HistoryStore {
         guard isPinned else {
             return try await commitPin(false, for: itemID, snapshots: [], now: now)
         }
-        let prepared = try await prepareFileSnapshots(for: itemID, at: now)
+        let snapshots = try await prepareFileSnapshots(for: itemID, at: now)
         do {
-            return try await commitPin(true, for: itemID, snapshots: prepared.attachments, now: now)
+            let summary = try await commitPin(true, for: itemID, snapshots: snapshots, now: now)
+            await settle(snapshots)
+            return summary
         } catch {
-            await assetStore.remove(relativePaths: prepared.createdPaths)
+            await settle(snapshots)
             throw error
         }
+    }
+
+    /// Ends the leases of files copied for a pin and removes the ones it did not use.
+    private func settle(_ snapshots: [SnapshotAttachment]) async {
+        let paths = snapshots.map(\.asset.relativePath)
+        paths.forEach(assetStore.release)
+        await removeOrphanedFiles(paths)
     }
 
     /// Unpinning keeps the card and its label, and restarts its retention period.
@@ -343,12 +370,22 @@ public actor HistoryStore {
         snapshots: [SnapshotAttachment],
         now: Date
     ) async throws -> ClipboardItemSummary {
-        try await pool.write { db in
+        let result = try await pool.write { db -> (ClipboardItemSummary, AssetGarbageCollection) in
             guard let row = try Self.summaryRow(db, id: itemID) else {
                 throw HistoryStoreError.itemNotFound(itemID)
             }
-            guard row.isPinned != isPinned else { return row.summary() }
+            guard row.isPinned != isPinned else { return (row.summary(), AssetGarbageCollection()) }
 
+            for snapshot in snapshots {
+                // Pinning again after the file changed replaces the copy kept earlier.
+                try db.execute(
+                    sql: """
+                    DELETE FROM clip_asset_reference WHERE item_id = ? AND role = ? AND asset_id =
+                        (SELECT snapshot_asset_id FROM clip_file WHERE item_id = ? AND position = ?)
+                    """,
+                    arguments: [itemID.rawValue, AssetReferenceRole.fileSnapshot.rawValue, itemID.rawValue, snapshot.position]
+                )
+            }
             for snapshot in snapshots {
                 try Self.registerAsset(db, snapshot.asset, itemID: itemID, role: .fileSnapshot)
                 try db.execute(
@@ -364,45 +401,48 @@ public actor HistoryStore {
             } else {
                 try db.execute(
                     sql: """
-                    UPDATE clip_item SET is_pinned = 0, pinned_at = NULL,
+                    UPDATE clip_item SET is_pinned = 0, pinned_at = NULL, session_id = COALESCE(?, session_id),
                         last_copied_at = ?, updated_at = ? WHERE id = ?
                     """,
-                    arguments: [now.timeIntervalSinceReferenceDate, now.timeIntervalSinceReferenceDate, itemID.rawValue]
+                    arguments: [try Self.currentSessionID(db)?.rawValue, now.timeIntervalSinceReferenceDate,
+                                now.timeIntervalSinceReferenceDate, itemID.rawValue]
                 )
             }
             guard let updated = try Self.summaryRow(db, id: itemID) else {
                 throw HistoryStoreError.itemNotFound(itemID)
             }
-            return updated.summary()
+            return (updated.summary(), try Self.collectUnreferencedAssets(db))
         }
+        await removeAssetFiles(result.1)
+        return result.0
     }
 
-    private func prepareFileSnapshots(
-        for itemID: ClipboardItemID,
-        at date: Date
-    ) async throws -> (attachments: [SnapshotAttachment], createdPaths: [String]) {
-        let pending = try await pool.read { db in
-            try ClipFileRow.fetchAll(
+    /// Copies the files of a card before it is pinned. A file already kept by an earlier
+    /// pin is copied again while its original is there, because it may have changed; once
+    /// the original is gone the kept copy stays as it is.
+    private func prepareFileSnapshots(for itemID: ClipboardItemID, at date: Date) async throws -> [SnapshotAttachment] {
+        let files = try await pool.read { db -> [PendingSnapshot] in
+            guard try Self.summaryRow(db, id: itemID)?.isPinned == false else { return [] }
+            return try ClipFileRow.fetchAll(
                 db,
-                sql: "SELECT * FROM clip_file WHERE item_id = ? AND snapshot_asset_id IS NULL ORDER BY position",
+                sql: "SELECT * FROM clip_file WHERE item_id = ? ORDER BY position",
                 arguments: [itemID.rawValue]
-            ).map { PendingSnapshot(position: $0.position, path: $0.path) }
+            ).map { PendingSnapshot(position: $0.position, path: $0.path, isKept: $0.snapshotAssetID != nil) }
         }
         var attachments: [SnapshotAttachment] = []
-        var createdPaths: [String] = []
-        for snapshot in pending {
+        for file in files {
+            if file.isKept, !FileManager.default.fileExists(atPath: file.path) { continue }
             do {
-                let stored = try await assetStore.snapshotFile(at: URL(fileURLWithPath: snapshot.path), createdAt: date)
-                attachments.append(SnapshotAttachment(position: snapshot.position, asset: stored.reference))
-                if stored.wasCreated {
-                    createdPaths.append(stored.reference.relativePath)
-                }
+                let stored = try await assetStore.snapshotFile(at: URL(fileURLWithPath: file.path), createdAt: date, leased: true)
+                attachments.append(SnapshotAttachment(position: file.position, asset: stored.reference))
             } catch {
-                await assetStore.remove(relativePaths: createdPaths)
+                // An unreadable original is no reason to lose the copy already kept.
+                if file.isKept { continue }
+                await settle(attachments)
                 throw HistoryStoreError.pinningFailed(itemID, Self.describe(error))
             }
         }
-        return (attachments, createdPaths)
+        return attachments
     }
 
     // MARK: - Collection
@@ -457,8 +497,12 @@ public actor HistoryStore {
                 )
             } else {
                 try db.execute(
-                    sql: "UPDATE clip_item SET is_collection = 0, last_copied_at = ?, updated_at = ? WHERE id = ?",
-                    arguments: [now.timeIntervalSinceReferenceDate, now.timeIntervalSinceReferenceDate, itemID.rawValue]
+                    sql: """
+                    UPDATE clip_item SET is_collection = 0, session_id = COALESCE(?, session_id),
+                        last_copied_at = ?, updated_at = ? WHERE id = ?
+                    """,
+                    arguments: [try Self.currentSessionID(db)?.rawValue, now.timeIntervalSinceReferenceDate,
+                                now.timeIntervalSinceReferenceDate, itemID.rawValue]
                 )
             }
             guard let updated = try Self.summaryRow(db, id: itemID) else {
@@ -622,18 +666,42 @@ public actor HistoryStore {
     // MARK: - Asset files
 
     /// Deletes asset files that no stored asset row refers to, for example files
-    /// left behind by a crash between writing a file and committing its row.
+    /// left behind by a crash between writing a file and committing its row. Files that
+    /// changed within `minimumAge` are left alone.
     @discardableResult
-    public func sweepAssetDirectory() async throws -> Int {
-        let known = try await pool.read { db in
-            try String.fetchAll(db, sql: "SELECT relative_path FROM clip_asset")
+    public func sweepAssetDirectory(minimumAge: TimeInterval = 0) async throws -> Int {
+        let assetStore = self.assetStore
+        // Under the writer, so no card can start referring to a file being swept.
+        let detached = try await pool.write { db in
+            let known = try String.fetchAll(db, sql: "SELECT relative_path FROM clip_asset")
+            return assetStore.detachEntries(notIn: Set(known), minimumAge: minimumAge)
         }
-        return await assetStore.removeFiles(notIn: Set(known))
+        await assetStore.discard(detached)
+        return detached.count
     }
 
     private func removeAssetFiles(_ garbage: AssetGarbageCollection) async {
-        guard !garbage.relativePaths.isEmpty else { return }
-        await assetStore.remove(relativePaths: garbage.relativePaths)
+        await removeOrphanedFiles(garbage.relativePaths, assetIDs: garbage.assetIDs)
+    }
+
+    /// Removes files whose rows are gone.
+    ///
+    /// The rows are checked again under the database writer: identical content may have
+    /// been captured since they were deleted, and its card now needs the same file. If
+    /// the check fails the files stay, and the sweep at the next launch collects them.
+    func removeOrphanedFiles(_ relativePaths: [String], assetIDs: [AssetID] = []) async {
+        guard !relativePaths.isEmpty else { return }
+        let assetStore = self.assetStore
+        let detached = try? await pool.write { db in
+            try Set(relativePaths).filter { path in
+                try Bool.fetchOne(
+                    db,
+                    sql: "SELECT NOT EXISTS(SELECT 1 FROM clip_asset WHERE relative_path = ?)",
+                    arguments: [path]
+                ) ?? false
+            }.compactMap(assetStore.detachUnlessLeased)
+        }
+        await assetStore.discard(detached ?? [], assetIDs: assetIDs)
     }
 
     private static func describe(_ error: any Error) -> String {
@@ -662,6 +730,8 @@ extension HistoryStore {
     struct PendingSnapshot: Sendable {
         var position: Int
         var path: String
+        /// An earlier pin already stored a copy.
+        var isKept: Bool
     }
 
     struct AssetGarbageCollection: Sendable {
@@ -679,13 +749,7 @@ extension HistoryStore {
         let ids = try await pool.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM clip_item WHERE kind = 'files'")
         }
-        let knownImages = try await pool.read { db -> [ClipboardRepresentation] in
-            let imageIDs = try String.fetchAll(db, sql: "SELECT id FROM clip_item WHERE kind = 'image'")
-            return try imageIDs.flatMap { rawID in
-                try Self.representations(db, itemID: ClipboardItemID(rawValue: rawID))
-                    .filter { $0.kind.isImage && $0.asset != nil }
-            }
-        }
+        guard !ids.isEmpty else { return 0 }
         var repaired = 0
         for rawID in ids {
             let id = ClipboardItemID(rawValue: rawID)
@@ -695,7 +759,8 @@ extension HistoryStore {
                 $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) }
             })
             var image: ClipboardItemInsertion
-            if let stored = knownImages.first(where: { digestComponents.contains($0.contentHash) }) {
+            // Looked up only for a path that names a digest, which hardly any does.
+            if !digestComponents.isEmpty, let stored = try await storedImage(withAnyDigest: digestComponents) {
                 // The export path contains the exact digest of bytes already owned
                 // by Kopi. Recover from our asset, never the other app's directory.
                 image = ClipboardItemInsertion(kind: .image, representations: [stored],
@@ -745,10 +810,28 @@ extension HistoryStore {
                 return (true, garbage)
             }
             await removeAssetFiles(changed.1)
+            await settleAssets(of: prepared, stored: false)
             if changed.0 { repaired += 1 }
         }
+        guard repaired > 0 else { return 0 }
         let garbage = try await pool.write { db in try Self.collectUnreferencedAssets(db) }
         await removeAssetFiles(garbage)
         return repaired
+    }
+
+    private func storedImage(withAnyDigest digests: Set<String>) async throws -> ClipboardRepresentation? {
+        try await pool.read { db in
+            for digest in digests {
+                let itemID = try String.fetchOne(db, sql: """
+                    SELECT r.item_id FROM clip_asset_reference r JOIN clip_item i ON i.id = r.item_id
+                    WHERE r.asset_id = ? AND r.role = ? AND i.kind = 'image' LIMIT 1
+                    """, arguments: [digest, AssetReferenceRole.representation.rawValue])
+                guard let itemID else { continue }
+                let match = try Self.representations(db, itemID: ClipboardItemID(rawValue: itemID))
+                    .first { $0.kind.isImage && $0.asset != nil && $0.contentHash == digest }
+                if let match { return match }
+            }
+            return nil
+        }
     }
 }

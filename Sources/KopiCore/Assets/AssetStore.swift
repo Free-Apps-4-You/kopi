@@ -9,6 +9,7 @@ public actor AssetStore {
     public nonisolated let rootDirectory: URL
 
     private let copier: any AssetFileCopying
+    private nonisolated let leases = AssetLeases()
 
     public init(rootDirectory: URL, copier: any AssetFileCopying = FileManagerAssetCopier()) throws {
         self.rootDirectory = rootDirectory.standardizedFileURL
@@ -25,15 +26,32 @@ public actor AssetStore {
             .appendingPathComponent("Assets", isDirectory: true)
     }
 
+    // MARK: - Leases
+
+    /// Keeps a stored file from being collected until it is released.
+    nonisolated func retain(_ relativePath: String) {
+        leases.retain(relativePath)
+    }
+
+    /// Lets go of a file that was retained or imported with `leased: true`, once a card refers to it
+    /// or nothing ever will.
+    nonisolated func release(_ relativePath: String) {
+        leases.release(relativePath)
+    }
+
     // MARK: - Writing
 
     /// Stores bytes as an asset and returns the reference to persist.
+    ///
+    /// A leased file is not removed by garbage collection until it is released, which is
+    /// what a capture needs between writing the file and committing its card.
     public func importData(
         _ data: Data,
         kind: AssetKind,
         fileExtension: String? = nil,
         originalPath: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        leased: Bool = false
     ) throws -> AssetSnapshot {
         let digest = ContentHasher.sha256Hex(data)
         let relativePath = Self.relativePath(
@@ -43,6 +61,9 @@ public actor AssetStore {
             fileNameHint: originalPath.map { URL(fileURLWithPath: $0).lastPathComponent }
         )
         let destination = try fileURL(forRelativePath: relativePath)
+        // Leased before looking for the file: a removal either happened already, and the
+        // file is written again below, or it can no longer happen.
+        if leased { leases.retain(relativePath) }
         let existed = FileManager.default.fileExists(atPath: destination.path)
         let existingAttributes = try? FileManager.default.attributesOfItem(atPath: destination.path)
         let existingSize = (existingAttributes?[.size] as? NSNumber)?.intValue
@@ -51,6 +72,7 @@ public actor AssetStore {
                 try Self.createDirectoryIfNeeded(destination.deletingLastPathComponent())
                 try data.write(to: destination, options: [.atomic])
             } catch {
+                if leased { leases.release(relativePath) }
                 throw Self.writeError(error, path: destination)
             }
         }
@@ -70,50 +92,48 @@ public actor AssetStore {
 
     /// Copies a file or folder into Kopi's storage so a pinned card keeps working
     /// after the original moves or disappears. The copy itself is delegated to the
-    /// injected ``AssetFileCopying`` implementation and runs off this actor.
-    public func snapshotFile(at source: URL, createdAt: Date = Date()) async throws -> AssetSnapshot {
+    /// injected ``AssetFileCopying`` implementation and, like the hashing, runs off this
+    /// actor, so pinning something large never holds up thumbnails or captures.
+    ///
+    /// The copy is made beside the store and moved into place only once it is complete,
+    /// so an interrupted copy is never mistaken for the finished one.
+    public func snapshotFile(at source: URL, createdAt: Date = Date(), leased: Bool = false) async throws -> AssetSnapshot {
         let source = source.standardizedFileURL
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
             throw AssetStoreError.sourceUnavailable(source.path)
         }
-
-        let sourceAttributes = try? fileManager.attributesOfItem(atPath: source.path)
-        let fileSize = (sourceAttributes?[.size] as? NSNumber)?.intValue ?? 0
+        let isFolder = isDirectory.boolValue
 
         let digest: String
         let byteCount: Int
-        if isDirectory.boolValue {
-            digest = try ContentHasher.sha256Hex(directoryAt: source)
-            byteCount = try Self.byteCount(ofDirectory: source)
-        } else {
-            do {
-                digest = try ContentHasher.sha256Hex(fileAt: source)
-            } catch {
-                throw AssetStoreError.sourceUnavailable(source.path)
-            }
-            byteCount = fileSize
+        do {
+            (digest, byteCount) = try await Task.detached(priority: .utility) {
+                isFolder
+                    ? (try ContentHasher.sha256Hex(directoryAt: source), try Self.byteCount(ofDirectory: source))
+                    : (try ContentHasher.sha256Hex(fileAt: source), Self.byteCount(ofFile: source))
+            }.value
+        } catch {
+            throw AssetStoreError.sourceUnavailable(source.path)
         }
 
         let relativePath = Self.relativePath(
             kind: .fileSnapshot,
             digest: digest,
-            fileExtension: isDirectory.boolValue ? nil : source.pathExtension,
-            fileNameHint: source.lastPathComponent
+            fileExtension: isFolder ? nil : source.pathExtension,
+            fileNameHint: isFolder ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
         )
         let destination = try fileURL(forRelativePath: relativePath)
-        let existed = fileManager.fileExists(atPath: destination.path)
-        if !existed {
-            do {
-                try Self.createDirectoryIfNeeded(destination.deletingLastPathComponent())
-                try await copier.copyItem(at: source, to: destination)
-            } catch {
-                throw Self.copyError(error, path: source.path)
+        if leased { leases.retain(relativePath) }
+        var created = false
+        do {
+            if !Self.isComplete(destination, isDirectory: isFolder, byteCount: byteCount) {
+                created = try await copy(source, to: destination, isDirectory: isFolder, byteCount: byteCount)
             }
-            guard fileManager.fileExists(atPath: destination.path) else {
-                throw AssetStoreError.copyFailed(source.path)
-            }
+        } catch {
+            if leased { leases.release(relativePath) }
+            throw Self.copyError(error, path: source.path)
         }
         return AssetSnapshot(
             reference: AssetReference(
@@ -125,14 +145,78 @@ public actor AssetStore {
                 createdAt: createdAt,
                 originalPath: source.path
             ),
-            wasCreated: !existed
+            wasCreated: created
         )
+    }
+
+    /// Copies through the staging folder, returning whether this call put the file there.
+    private func copy(_ source: URL, to destination: URL, isDirectory: Bool, byteCount: Int) async throws -> Bool {
+        let staged = try stagingURL()
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try await copier.copyItem(at: source, to: staged)
+        guard Self.isComplete(staged, isDirectory: isDirectory, byteCount: byteCount) else {
+            throw AssetStoreError.copyFailed(source.path)
+        }
+        try Self.createDirectoryIfNeeded(destination.deletingLastPathComponent())
+        // Another pin of the same content may have finished while this one was copying.
+        if Self.isComplete(destination, isDirectory: isDirectory, byteCount: byteCount) { return false }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: staged, to: destination)
+        return true
+    }
+
+    /// Whether everything that was meant to be stored is there. Sizes are compared, which
+    /// also catches a copy an earlier version left unfinished.
+    private static func isComplete(_ url: URL, isDirectory: Bool, byteCount: Int) -> Bool {
+        var storedAsDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &storedAsDirectory),
+              storedAsDirectory.boolValue == isDirectory else { return false }
+        return (isDirectory ? (try? Self.byteCount(ofDirectory: url)) : Self.byteCount(ofFile: url)) == byteCount
+    }
+
+    private nonisolated func stagingURL() throws -> URL {
+        let directory = rootDirectory.appendingPathComponent(Self.stagingDirectoryName, isDirectory: true)
+        try Self.createDirectoryIfNeeded(directory)
+        return directory.appendingPathComponent(UUID().uuidString)
+    }
+
+    // MARK: - Handing out
+
+    /// A stored file under the name the user knows, for pasting into other applications.
+    ///
+    /// Stored names start with a digest. The copy made here is a clone on the same
+    /// volume, and is cleared away with the other leftovers at the next launch.
+    func exportedFile(for reference: AssetReference, named name: String) throws -> URL {
+        let source = fileURL(for: reference)
+        guard FileManager.default.fileExists(atPath: source.path) else {
+            throw AssetStoreError.assetNotFound(reference.id)
+        }
+        let directory = rootDirectory
+            .appendingPathComponent(Self.exportDirectoryName, isDirectory: true)
+            .appendingPathComponent(String(reference.id.rawValue.prefix(32)), isDirectory: true)
+        let destination = directory.appendingPathComponent(Self.sanitizedName(name) ?? source.lastPathComponent)
+        guard !FileManager.default.fileExists(atPath: destination.path) else { return destination }
+        do {
+            try Self.createDirectoryIfNeeded(directory)
+            let staged = try stagingURL()
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try FileManager.default.copyItem(at: source, to: staged)
+            try FileManager.default.moveItem(at: staged, to: destination)
+        } catch {
+            throw Self.copyError(error, path: source.path)
+        }
+        return destination
     }
 
     // MARK: - Reading
 
+    /// The stored file. A snapshot may be a file or a folder, which only the disk can
+    /// tell: a file URL with a trailing slash is refused by the applications it is
+    /// handed to.
     public nonisolated func fileURL(for reference: AssetReference) -> URL {
-        rootDirectory.appendingPathComponent(reference.relativePath, isDirectory: reference.kind == .fileSnapshot)
+        reference.kind == .fileSnapshot
+            ? rootDirectory.appendingPathComponent(reference.relativePath)
+            : rootDirectory.appendingPathComponent(reference.relativePath, isDirectory: false)
     }
 
     public func readData(for reference: AssetReference) throws -> Data {
@@ -158,24 +242,6 @@ public actor AssetStore {
 
     // MARK: - Removing
 
-    /// Removes the given assets. Paths outside the store are rejected, and missing
-    /// files are ignored, so callers can garbage collect without special cases.
-    @discardableResult
-    public func remove(relativePaths: [String]) -> Int {
-        var removed = 0
-        for relativePath in relativePaths {
-            guard let url = try? fileURL(forRelativePath: relativePath) else { continue }
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            do {
-                try FileManager.default.removeItem(at: url)
-                removed += 1
-            } catch {
-                continue
-            }
-        }
-        return removed
-    }
-
     public func removeAll() throws {
         guard FileManager.default.fileExists(atPath: rootDirectory.path) else { return }
         do {
@@ -186,33 +252,65 @@ public actor AssetStore {
         }
     }
 
-    /// Removes stored files that are not in `kept`, returning how many were deleted.
-    /// Used to collect files whose rows are gone, for example after a crash between
-    /// writing a file and committing its row.
-    @discardableResult
-    public func removeFiles(notIn kept: Set<String>) -> Int {
-        let keys: [URLResourceKey] = [.isRegularFileKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: rootDirectory,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return 0
+    /// Moves a stored file out of the store unless a capture still needs it, returning
+    /// where it went so it can be deleted outside any transaction or lock.
+    ///
+    /// Synchronous on purpose: ``HistoryStore`` calls it while it holds the database
+    /// writer, so no card can start referring to the file in between.
+    nonisolated func detachUnlessLeased(_ relativePath: String) -> URL? {
+        guard let url = try? fileURL(forRelativePath: relativePath), let staged = try? stagingURL() else { return nil }
+        let moved = leases.removeUnlessLeased(relativePath) {
+            (try? FileManager.default.moveItem(at: url, to: staged)) != nil
         }
-        let rootPath = rootDirectory.standardizedFileURL.path
-        var removed = 0
-        for case let file as URL in enumerator {
-            guard (try? file.resourceValues(forKeys: Set(keys)).isRegularFile) == true else { continue }
-            let relativePath = String(file.standardizedFileURL.path.dropFirst(rootPath.count + 1))
-            guard !kept.contains(relativePath) else { continue }
-            if (try? FileManager.default.removeItem(at: file)) != nil {
-                removed += 1
+        return moved ? staged : nil
+    }
+
+    /// Detaches every stored entry that is neither in `kept` nor leased. An entry is a
+    /// file, or a whole pinned folder: what is inside a folder is never judged on its own.
+    /// Entries changed within `minimumAge` are left for a later sweep.
+    nonisolated func detachEntries(notIn kept: Set<String>, minimumAge: TimeInterval, now: Date = Date()) -> [URL] {
+        let manager = FileManager.default
+        var detached: [URL] = []
+        for kind in AssetKind.allCases {
+            let directory = rootDirectory.appendingPathComponent(kind.directoryName, isDirectory: true)
+            for name in (try? manager.contentsOfDirectory(atPath: directory.path)) ?? [] {
+                let relativePath = "\(kind.directoryName)/\(name)"
+                guard !kept.contains(relativePath) else { continue }
+                if minimumAge > 0 {
+                    let entry = directory.appendingPathComponent(name)
+                    let changed = try? entry.resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate
+                    guard let changed, now.timeIntervalSince(changed) >= minimumAge else { continue }
+                }
+                if let url = detachUnlessLeased(relativePath) { detached.append(url) }
             }
         }
-        return removed
+        return detached
+    }
+
+    /// Deletes files that were detached from the store, and the named copies of the
+    /// assets they belonged to.
+    func discard(_ detached: [URL], assetIDs: [AssetID] = []) {
+        for url in detached {
+            try? FileManager.default.removeItem(at: url)
+        }
+        let exports = rootDirectory.appendingPathComponent(Self.exportDirectoryName, isDirectory: true)
+        for id in assetIDs {
+            try? FileManager.default.removeItem(at: exports.appendingPathComponent(String(id.rawValue.prefix(32))))
+        }
+    }
+
+    /// Clears copies that were interrupted, or handed out, during an earlier run. Only
+    /// call it at launch, before anything is copied.
+    public func clearTemporaryFiles() {
+        for name in [Self.stagingDirectoryName, Self.exportDirectoryName] {
+            try? FileManager.default.removeItem(at: rootDirectory.appendingPathComponent(name, isDirectory: true))
+        }
     }
 
     // MARK: - Paths
+
+    private static let stagingDirectoryName = ".staging"
+    private static let exportDirectoryName = ".exports"
 
     nonisolated func fileURL(forRelativePath relativePath: String) throws -> URL {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
@@ -252,6 +350,11 @@ public actor AssetStore {
         } catch {
             throw writeError(error, path: url)
         }
+    }
+
+    private static func byteCount(ofFile url: URL) -> Int {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.intValue ?? 0
     }
 
     private static func byteCount(ofDirectory url: URL) throws -> Int {

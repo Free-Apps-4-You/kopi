@@ -4,11 +4,13 @@ import KopiCore
 /// Content preview of a card, one shape per kind.
 struct CardPreviewBody: View {
     let item: ClipboardItemSummary
+    let searchText: String
     @ObservedObject var preview: PreviewStore.Entry
     @Environment(\.colorSchemeContrast) private var contrast
 
-    init(item: ClipboardItemSummary, previews: PreviewStore) {
+    init(item: ClipboardItemSummary, previews: PreviewStore, searchText: String = "") {
         self.item = item
+        self.searchText = searchText
         self.preview = previews.entry(for: item.id)
     }
 
@@ -44,7 +46,7 @@ struct CardPreviewBody: View {
     /// Readable excerpt: a little more room between the lines and a limit that fits the
     /// media area without crowding the meta row.
     private func excerpt(_ text: String) -> some View {
-        Text(text)
+        Text(text, matching: searchText)
             .font(.system(size: 12))
             .lineSpacing(2.5)
             .lineLimit(6)
@@ -57,10 +59,8 @@ struct CardPreviewBody: View {
     private var richText: some View {
         if let color = ClipboardColor.parse(item.excerpt) {
             ColorClipView(color: color)
-        } else if let document = preview.richText, !document.isEmpty {
-            RichTextPreviewView(document: document, selectable: false)
-                .clipped()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else if let text = preview.cardText {
+            RichCardTextView(text: text)
         } else {
             excerpt(item.excerpt)
         }
@@ -73,24 +73,24 @@ struct CardPreviewBody: View {
                     .fill(KopiTheme.accentWash)
                     .frame(width: 26, height: 26)
                     .overlay(
-                        Image(systemName: "globe").kopiTooltip("Web link")
+                        Image(systemName: "globe")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(KopiTheme.accent)
                     )
-                Text(item.domain ?? item.displayTitle)
+                Text(item.domain ?? item.displayTitle, matching: searchText)
                     .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
             if let url = item.primaryURL?.absoluteString, url != item.domain {
-                Text(url)
+                Text(url, matching: searchText)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
                     .truncationMode(.middle)
             }
             if let label = item.label, !label.isEmpty {
-                Text(label)
+                Text(label, matching: searchText)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -124,7 +124,7 @@ struct CardPreviewBody: View {
         } else {
             ZStack {
                 KopiTheme.insetSurface
-                Image(systemName: "photo").kopiTooltip("Image")
+                Image(systemName: "photo")
                     .font(.system(size: 20, weight: .light))
                     .foregroundStyle(.secondary)
             }
@@ -149,7 +149,7 @@ struct CardPreviewBody: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(item.fileNames.first ?? item.displayTitle)
+            Text(item.fileNames.first ?? item.displayTitle, matching: searchText)
                 .font(.system(size: 11.5, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -167,7 +167,7 @@ struct CardPreviewBody: View {
             .fill(KopiTheme.accentWash)
             .frame(width: 28, height: 28)
             .overlay(
-                Image(systemName: FileIcons.symbolName(forFileName: name)).kopiTooltip("File")
+                Image(systemName: FileIcons.symbolName(forFileName: name))
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(KopiTheme.accent)
             )

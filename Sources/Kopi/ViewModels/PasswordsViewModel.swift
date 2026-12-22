@@ -20,6 +20,11 @@ final class PasswordsViewModel: ObservableObject {
     @Published private(set) var needsKeyMigration = false
     @Published var message: String?
     var onRequestCancel: (() -> Void)?
+    /// Puts a password on the clipboard. Set by the panel, which owns the clipboard.
+    var onCopy: ((String) async throws -> Void)?
+    /// The entry copied a moment ago.
+    @Published private(set) var copiedID: UUID?
+    private var copiedTask: Task<Void, Never>?
     private let vault: PasswordVault
     private var request = UUID()
     private var hideTask: Task<Void, Never>?
@@ -122,6 +127,30 @@ final class PasswordsViewModel: ObservableObject {
             }
         } catch { if request == token { message = error.localizedDescription } }
     }
+    /// Copies a password without showing it. macOS asks first, as it does for Show, unless
+    /// this very password is on screen already.
+    func copy(_ record: PasswordRecord) async {
+        guard visible, !isBusy, let onCopy else { return }
+        let shown = revealedID == record.id ? revealed : nil
+        if shown == nil { lock() }
+        let token = request
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let secret = if let shown { shown } else { try await vault.reveal(record.id) }
+            // Leaving the tab while macOS was asking means it is not wanted any more.
+            guard request == token, visible else { return }
+            try await onCopy(secret.password)
+            message = nil
+            copiedID = record.id
+            copiedTask?.cancel()
+            copiedTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                self?.copiedID = nil
+            }
+        } catch { if request == token { message = error.localizedDescription } }
+    }
     func delete(_ record: PasswordRecord) async {
         guard !isBusy else { return }
         lock()
@@ -137,6 +166,7 @@ final class PasswordsViewModel: ObservableObject {
 private final class VaultSessionObservers: @unchecked Sendable {
     private let center: NotificationCenter
     private let tokens: [NSObjectProtocol]
+    private let screenLockToken: NSObjectProtocol
     @MainActor init(onLock: @escaping @MainActor @Sendable () -> Void) {
         let center = NSWorkspace.shared.notificationCenter
         self.center = center
@@ -145,6 +175,13 @@ private final class VaultSessionObservers: @unchecked Sendable {
                 MainActor.assumeIsolated { onLock() }
             }
         }
+        // Locking the screen neither ends the session nor puts the Mac to sleep.
+        screenLockToken = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { _ in MainActor.assumeIsolated { onLock() } }
     }
-    deinit { tokens.forEach(center.removeObserver) }
+    deinit {
+        tokens.forEach(center.removeObserver)
+        DistributedNotificationCenter.default().removeObserver(screenLockToken)
+    }
 }

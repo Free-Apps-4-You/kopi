@@ -4,6 +4,8 @@ import Foundation
 public enum ClipboardServiceError: Error, Sendable, Equatable {
     /// The card has no content Kopi can place on the pasteboard.
     case nothingToWrite(ClipboardItemID)
+    /// The files of the card were moved or deleted, and Kopi holds no copy of them.
+    case originalMissing(ClipboardItemID)
     /// The clipboard kept changing while it was being read, so nothing was stored.
     case clipboardChanged
 }
@@ -32,12 +34,25 @@ public actor ClipboardService {
     private let status: ClipboardCaptureStatus?
     private let pollInterval: Duration
     private var excludedApplications: ExcludedApplications
+    private var skipsConfidentialCopies = true
+    /// The generation Kopi wrote itself. Set in the same step as the write, so no tick
+    /// can run in between and mistake the write for a copy made elsewhere.
+    private var ownCopy: OwnCopyState?
+    /// Frontmost application at the previous tick, kept only while apps are excluded.
+    private var previousFrontmostApp: SourceAppInfo?
+
+    /// The generation of a password Kopi copied, until it is cleared.
+    private var confidentialChangeCount: Int?
+    private var confidentialTask: Task<Void, Never>?
 
     private var isStarted = false
     private var isCaptureDisabled = false
     private var isSuspended = false
     private var block: ClipboardCaptureBlock?
     private var rememberedChangeCount: Int?
+    /// The generation that was current when a pause ended. Kept apart from the remembered
+    /// one, which a tick that began before the pause may still set to an older value.
+    private var skippedChangeCount: Int?
     private var launchImportChangeCount: Int?
     private var tickHandle: (any CaptureTickHandle)?
     private var lifecycleObservation: (any PasteboardLifecycleObservation)?
@@ -99,6 +114,7 @@ public actor ClipboardService {
 
     /// Stops observing and cancels the scheduled tick.
     public func stop() async {
+        clearConfidentialCopy()
         guard isStarted else { return }
         isStarted = false
         lifecycleObservation?.cancel()
@@ -109,14 +125,17 @@ public actor ClipboardService {
 
     /// Turns capture off or on, from the Pause capture setting.
     ///
-    /// Nothing is read or stored while capture is off, and the clipboard's latest
-    /// content is captured once it is switched back on.
+    /// Nothing is read or stored while capture is off. What is on the clipboard when it is
+    /// switched back on was copied while the user did not want copies saved, so it is left
+    /// alone; saving starts with the next copy.
     public func setCapturePaused(_ isPaused: Bool) async {
         guard isCaptureDisabled != isPaused else { return }
         isCaptureDisabled = isPaused
         if isPaused {
             cancelTicker()
         } else {
+            skippedChangeCount = pasteboard.changeCount
+            previousFrontmostApp = nil
             await scheduleTicker()
         }
         await publish()
@@ -127,6 +146,12 @@ public actor ClipboardService {
     /// Replaces the applications Kopi must not capture from.
     public func setExcludedApplications(_ excluded: ExcludedApplications) {
         excludedApplications = excluded
+        if excluded.isEmpty { previousFrontmostApp = nil }
+    }
+
+    /// Whether copies marked as passwords or as temporary content are left alone.
+    public func setSkipsConfidentialCopies(_ skips: Bool) {
+        skipsConfidentialCopies = skips
     }
 
     /// Clears a denied-access block — after the user allowed Kopi in System Settings —
@@ -178,9 +203,12 @@ public actor ClipboardService {
         if isCaptureDisabled { return .paused(.captureDisabled) }
 
         let changeCount = pasteboard.changeCount
-        guard changeCount != rememberedChangeCount else { return .unchanged(changeCount: changeCount) }
+        guard changeCount != rememberedChangeCount, changeCount != skippedChangeCount else {
+            if !excludedApplications.isEmpty { previousFrontmostApp = frontmostApp.frontmostApp() }
+            return .unchanged(changeCount: changeCount)
+        }
 
-        if let ownCopy = try? await store.ownCopyState(), ownCopy.changeCount == changeCount {
+        if let ownCopy, ownCopy.changeCount == changeCount {
             rememberedChangeCount = changeCount
             return .ownCopy(itemID: ownCopy.itemID, changeCount: changeCount)
         }
@@ -188,9 +216,17 @@ public actor ClipboardService {
         // A pre-launch copy has no trustworthy source. Never attribute it to the
         // app that happens to be frontmost when Kopi starts.
         let sourceApp = launchImportChangeCount == changeCount ? nil : frontmostApp.frontmostApp()
-        guard !excludedApplications.excludes(sourceApp) else {
+        // The copy happened at some point since the previous tick, so an excluded app that
+        // was in front then may be where it came from.
+        let earlierApp = previousFrontmostApp
+        if !excludedApplications.isEmpty { previousFrontmostApp = sourceApp }
+        guard !excludedApplications.excludes(sourceApp), !excludedApplications.excludes(earlierApp) else {
             rememberedChangeCount = changeCount
             return .excludedApp(changeCount: changeCount)
+        }
+        if skipsConfidentialCopies, pasteboard.isConfidential {
+            rememberedChangeCount = changeCount
+            return .confidential(changeCount: changeCount)
         }
 
         let snapshot: PasteboardSnapshot
@@ -201,6 +237,9 @@ public actor ClipboardService {
         } catch {
             return .failed(changeCount: changeCount, reason: Self.describe(error))
         }
+
+        // The checks above looked at one generation. Newer content has to pass them too.
+        guard snapshot.changeCount == changeCount else { return .rejectedSnapshot(changeCount: snapshot.changeCount) }
 
         let insertion: ClipboardItemInsertion
         do {
@@ -224,6 +263,7 @@ public actor ClipboardService {
             // extracted no longer describes it. Remember the read generation only, and
             // let the next tick pick up the newer content.
             rememberedChangeCount = snapshot.changeCount
+            await store.discard(insertion)
             return .rejectedSnapshot(changeCount: settled)
         }
 
@@ -289,11 +329,18 @@ public actor ClipboardService {
     /// and is captured as usual.
     @discardableResult
     public func copyToPasteboard(_ itemID: ClipboardItemID) async throws -> OwnCopyState {
-        let request = try await writeRequest(for: itemID)
-        let changeCount = try pasteboard.write(request)
-        let state = OwnCopyState(itemID: itemID, changeCount: changeCount)
-        try await store.recordOwnCopy(state)
-        return state
+        try await write(try await writeRequest(for: itemID), itemID: itemID)
+    }
+
+    /// Puts only the text of a stored card on the pasteboard, without its formatting.
+    @discardableResult
+    public func copyPlainTextToPasteboard(of itemID: ClipboardItemID, transform: TextTransform? = nil) async throws -> OwnCopyState {
+        guard let detail = try await store.detail(for: itemID) else {
+            throw HistoryStoreError.itemNotFound(itemID)
+        }
+        guard let text = detail.pasteableText else { throw ClipboardServiceError.nothingToWrite(itemID) }
+        let result = try transform.map { try $0.apply(to: text) } ?? text
+        return try await write(Self.plainTextRequest(result), itemID: itemID)
     }
 
     /// Puts plain text on the pasteboard as Kopi's own copy.
@@ -303,27 +350,68 @@ public actor ClipboardService {
     /// write into a card, while the next external copy still is captured.
     @discardableResult
     public func copyPlainTextToPasteboard(_ text: String) async throws -> OwnCopyState {
-        let changeCount = try pasteboard.write(
-            PasteboardWriteRequest(flavours: [
-                PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: text)
-            ])
-        )
-        let state = OwnCopyState(itemID: ClipboardItemID(), changeCount: changeCount)
-        try await store.recordOwnCopy(state)
+        try await write(Self.plainTextRequest(text))
+    }
+
+    /// How long a copied password stays on the clipboard.
+    public static let confidentialLifetime = Duration.seconds(45)
+
+    /// Puts a password on the pasteboard, marked so that other clipboard managers leave it
+    /// alone, and takes it off again after a while unless something else was copied.
+    @discardableResult
+    public func copyConfidentialToPasteboard(
+        _ text: String,
+        clearsAfter lifetime: Duration = ClipboardService.confidentialLifetime
+    ) async throws -> OwnCopyState {
+        let state = try await write(PasteboardWriteRequest(flavours: [
+            PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: text),
+            PasteboardFlavour(type: ConfidentialPasteboardMarker.concealed, data: Data())
+        ]))
+        confidentialChangeCount = state.changeCount
+        confidentialTask?.cancel()
+        confidentialTask = Task { [weak self] in
+            try? await Task.sleep(for: lifetime)
+            guard !Task.isCancelled else { return }
+            await self?.clearConfidentialCopy()
+        }
         return state
+    }
+
+    /// Takes a copied password off the pasteboard if it is still there. Also done on quit,
+    /// after which nothing could clear it any more.
+    public func clearConfidentialCopy() {
+        confidentialTask?.cancel()
+        confidentialTask = nil
+        guard let copied = confidentialChangeCount else { return }
+        confidentialChangeCount = nil
+        guard pasteboard.changeCount == copied else { return }
+        ownCopy = OwnCopyState(itemID: ClipboardItemID(), changeCount: pasteboard.clear())
     }
 
     /// Copies formatted external content without capturing our own write as a new card.
     @discardableResult
     public func copyRichTextToPasteboard(_ document: RichTextDocument) async throws -> OwnCopyState {
-        let changeCount = try pasteboard.write(PasteboardWriteRequest(flavours: [
+        try await write(PasteboardWriteRequest(flavours: [
             PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: document.plainText),
             PasteboardFlavour(type: ClipboardRepresentationKind.html.pasteboardType, string: document.html()),
             PasteboardFlavour(type: ClipboardRepresentationKind.rtf.pasteboardType, data: document.rtf())
         ]))
-        let state = OwnCopyState(itemID: ClipboardItemID(), changeCount: changeCount)
-        try await store.recordOwnCopy(state)
+    }
+
+    /// The one place Kopi writes to the pasteboard. The generation is remembered before
+    /// anything is awaited; storing it is bookkeeping, and a copy that already reached
+    /// the pasteboard is not reported as failed because of it.
+    private func write(_ request: PasteboardWriteRequest, itemID: ClipboardItemID = ClipboardItemID()) async throws -> OwnCopyState {
+        let state = OwnCopyState(itemID: itemID, changeCount: try pasteboard.write(request))
+        ownCopy = state
+        try? await store.recordOwnCopy(state)
         return state
+    }
+
+    private static func plainTextRequest(_ text: String) -> PasteboardWriteRequest {
+        PasteboardWriteRequest(flavours: [
+            PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: text)
+        ])
     }
 
     /// The flavours a card is placed on the pasteboard as, without writing them.
@@ -333,15 +421,15 @@ public actor ClipboardService {
         }
         switch detail.summary.kind {
         case .files:
-            let items = detail.fileReferences.map { reference in
-                PasteboardItemSnapshot(flavours: [
-                    PasteboardFlavour(
-                        type: ClipboardRepresentationKind.fileURL.pasteboardType,
-                        string: reference.url.absoluteString
-                    )
-                ])
+            guard !detail.fileReferences.isEmpty else { throw ClipboardServiceError.nothingToWrite(itemID) }
+            var items: [PasteboardItemSnapshot] = []
+            for reference in detail.fileReferences {
+                guard let url = try await availableURL(of: reference) else { continue }
+                items.append(PasteboardItemSnapshot(flavours: [
+                    PasteboardFlavour(type: ClipboardRepresentationKind.fileURL.pasteboardType, string: url.absoluteString)
+                ]))
             }
-            guard !items.isEmpty else { throw ClipboardServiceError.nothingToWrite(itemID) }
+            guard !items.isEmpty else { throw ClipboardServiceError.originalMissing(itemID) }
             return PasteboardWriteRequest(items: items)
         case .text, .richText, .link, .image:
             var flavours: [PasteboardFlavour] = []
@@ -352,6 +440,15 @@ public actor ClipboardService {
             guard !flavours.isEmpty else { throw ClipboardServiceError.nothingToWrite(itemID) }
             return PasteboardWriteRequest(flavours: flavours)
         }
+    }
+
+    /// Where a copied file is now: still at its original place, or in the copy Kopi kept
+    /// when the card was pinned. `nil` when it is gone.
+    private func availableURL(of reference: FileReference) async throws -> URL? {
+        // Another application's private folder is never probed; see ``CaptureProcessor``.
+        if CaptureProcessor.isPrivateAppStorage(reference.url) || reference.isOriginalAvailable { return reference.url }
+        guard let snapshot = reference.snapshot else { return nil }
+        return try await store.assetStore.exportedFile(for: snapshot, named: reference.displayName)
     }
 
     private func payload(of representation: ClipboardRepresentation) async throws -> Data? {
@@ -391,7 +488,10 @@ public actor ClipboardService {
                 capturedAt: now,
                 destination: destination
             )
-            guard pasteboard.changeCount == snapshot.changeCount else { continue }
+            guard pasteboard.changeCount == snapshot.changeCount else {
+                await store.discard(insertion)
+                continue
+            }
             return try await store.insert(insertion)
         }
         throw ClipboardServiceError.clipboardChanged
@@ -445,6 +545,7 @@ public actor ClipboardService {
         case let error as ClipboardServiceError:
             switch error {
             case .nothingToWrite: return "the card has no content to write"
+            case .originalMissing: return "the original files are no longer available"
             case .clipboardChanged: return "the clipboard changed while it was being read"
             }
         default:

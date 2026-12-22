@@ -79,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = MainMenu.make(settingsTarget: self, settingsAction: #selector(openSettings))
         do {
             let environment = try AppEnvironment.bootstrap()
             self.environment = environment
@@ -122,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    @objc private func openSettings() {
+        environment?.panelModel.onSettingsRequested?()
+    }
+
     // MARK: - Wiring
 
     private func start(_ environment: AppEnvironment) {
@@ -151,7 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menuBarController = MenuBarController(
             toggle: { [weak panelController] in panelController?.toggle() },
-            open: { [weak panelController] in panelController?.open() },
+            open: { [weak panelController] in panelController?.open(from: "menu") },
+            togglePause: { [weak environment] in environment?.settings.update { $0.isCapturePaused.toggle() } },
             clearHistory: { [weak environment] in environment?.clearHistory(withConfirmation: true) },
             openSettings: { [weak panelController, weak settingsWindowController] in
                 panelController?.showSettings { [weak settingsWindowController] in settingsWindowController?.show() }
@@ -190,6 +196,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 environment.panelModel.queueStatus(notice)
             }
             apply(environment.settings.settings)
+            if await environment.panelModel.welcomeIfNew() {
+                panelController.open(from: "first launch")
+            } else {
+                panelController.prerender()
+            }
+            await environment.tidyUp()
         }
     }
 
@@ -199,7 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.appearance = settings.appearance.nsAppearance
         environment.apply(settings: settings)
         panelController?.settingsDidChange()
-        radialController?.configure(enabled: settings.radialEnabled, trigger: settings.radialTrigger)
+        radialController?.configure(enabled: settings.radialEnabled, trigger: settings.radialTrigger,
+                                    usesDepthEffects: KopiDepth.isAllowed(bySetting: settings.usesDepthEffects))
         if hotKey?.register(settings.activeHotkey, onPress: { [weak panelController] in panelController?.toggle() }) == false,
            settings.activeHotkey != nil {
             environment.panelModel.queueStatus("That shortcut is already taken by another application.")

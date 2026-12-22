@@ -16,6 +16,7 @@ struct PanelRootView: View {
         panel
             .padding(KopiTheme.shadowInset)
             .environment(\.kopiCompactCards, model.usesCompactCards)
+            .environment(\.kopiDepthEnabled, model.usesDepthEffects)
 
             .alert("Save changes before leaving?", isPresented: $model.showsSavePrompt) {
                 Button("Save") { Task { await model.saveAndContinue() } }
@@ -118,7 +119,9 @@ struct PanelRootView: View {
             VStack(spacing: 0) {
             content
             Divider().overlay(KopiTheme.border(contrast: contrast))
-            PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState)
+            PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState) {
+                Task { await model.undoDeletion() }
+            }
             }
             .modifier(PanelFocusEffect(model: model, notes: model.notes, passwords: model.passwords))
             .overlay { bodyOverlays }
@@ -177,10 +180,10 @@ struct PanelRootView: View {
         .accessibilityLabel("Close Kopi").kopiTooltip("Close Kopi")
     }
 
-    /// The grid of the selected section, or the Notes section. Each section keeps its
-    /// own identity so a change of kind reads as a transition rather than a snap; a
-    /// change of source only reloads the same grid. The collection takes drops of
-    /// content from other applications, from Finder, and of cards of another chip.
+    /// The grid of the selected section, or the Notes section. The kinds of cards share
+    /// one grid, and a change of kind turns the new cards in from the side their tab is
+    /// on. The collection takes drops of content from other applications, from Finder, and
+    /// of cards of another chip.
     private var content: some View {
         ZStack {
             if model.section == .notes {
@@ -191,10 +194,11 @@ struct PanelRootView: View {
                 PasswordsTabView(model: model.passwords, query: model.queryText)
             } else {
                 ClipboardTabView(model: model, commands: commands, scope: model.listScope)
-                    .id(model.section)
                     .transition(.identity)
             }
         }
+        .modifier(TurnOnChange(value: model.section, direction: Self.side))
+        .modifier(TurnOnChange(value: model.source, direction: { $1 == nil ? -1 : ($0 == .collection ? -1 : 1) }))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
         .onDrop(
@@ -224,30 +228,39 @@ struct PanelRootView: View {
     @ViewBuilder
     private var overlays: some View {
         ZStack {
-            if model.preview != nil {
-                PreviewOverlay(model: model, commands: commands)
-                    .transition(overlayTransition)
+            if let preview = model.preview {
+                PreviewOverlay(model: model, preview: preview, commands: commands)
+                    .transition(.kopiOverlay)
             }
-            if model.editor != nil {
-                ClipboardEditorView(model: model)
-                    .transition(overlayTransition)
+            if let editor = model.editor {
+                ClipboardEditorView(model: model, editor: editor)
+                    .transition(.kopiOverlay)
             }
-            NewItemComposerView(model: model)
+            if let draft = model.newItemDraft {
+                NewItemComposerView(model: model, draft: draft)
+                    .transition(.kopiOverlay)
+            }
             PasswordComposerView(model: model.passwords)
             if model.section == .notes {
                 NotesPanelOverlays(model: model.notes, commands: commands)
             }
+            if model.showsWelcome {
+                WelcomeView(hotkey: model.welcomeHotkey, radialTrigger: model.welcomeRadialTrigger,
+                            hoverIsOn: model.welcomeHoverIsOn) { model.dismissWelcome() }
+                    .transition(.kopiOverlay)
+            }
         }
-        .animation(KopiMotion.animation(KopiMotion.overlay, reduceMotion: reduceMotion), value: model.preview?.itemID)
-        .animation(KopiMotion.animation(KopiMotion.overlay, reduceMotion: reduceMotion), value: model.editor?.itemID)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.preview != nil)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.editor?.itemID)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.newItemDraft?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsWelcome)
     }
 
-    private var contentTransition: AnyTransition {
-        KopiMotion.transition(.opacity, reduceMotion: reduceMotion)
-    }
-
-    private var overlayTransition: AnyTransition {
-        KopiMotion.transition(.kopiSurface, reduceMotion: reduceMotion)
+    /// A tab further to the right turns in from the right.
+    private static func side(from old: PanelSection, to new: PanelSection) -> Double {
+        let order = PanelSection.allCases
+        guard let from = order.firstIndex(of: old), let to = order.firstIndex(of: new) else { return 0 }
+        return to > from ? 1 : -1
     }
 
     private var searchPrompt: String {
@@ -260,16 +273,17 @@ struct PanelRootView: View {
         }
     }
 
-    private var hints: String {
-        if model.section == .passwords { return "Passwords are encrypted · Show requires macOS authentication · Hidden again after 20 seconds" }
+    private var hints: PanelHints {
+        if model.section == .passwords {
+            return .note("Encrypted. macOS asks before a password is shown or copied, and copied ones leave the clipboard after 45 seconds.")
+        }
         if model.section == .notes {
-            return "Click copies · Return copies · Space maximises · ⌘C copies · Drag to another app"
+            return .keys([KeyHint("↩", "Copy"), KeyHint("Space", "Preview"), KeyHint("← → ↑ ↓", "Select"), KeyHint("⌘O", "Open in Notes")])
         }
-        if model.source == .collection {
-            return "Click copies · Return copies · ⌘V collects · Space previews · ⌘E edits"
-        }
-        let pinHint = model.source == .pinned ? "⌘P unpins" : "⌘P pins"
-        return "Click copies · Return copies · ⌘C copies · Space previews · ⌘E edits · \(pinHint) · ⌘1–9 copies"
+        let shared = [KeyHint("↩", "Copy"), KeyHint("Space", "Preview"), KeyHint("← → ↑ ↓", "Select")]
+        let rest = [KeyHint("⇧⌘C", "Copy plain"), KeyHint("⌘E", "Edit"), KeyHint("⌘⌫", "Delete")]
+        if model.source == .collection { return .keys(shared + [KeyHint("⌘V", "Collect")] + rest) }
+        return .keys(shared + [KeyHint("⌘P", model.source == .pinned ? "Unpin" : "Pin")] + rest)
     }
 }
 
@@ -282,12 +296,12 @@ private struct NotesPanelOverlays: View {
 
     var body: some View {
         ZStack {
-            if model.preview != nil {
-                NotesPreviewView(model: model, commands: commands)
-                    .transition(KopiMotion.transition(.kopiSurface, reduceMotion: reduceMotion))
+            if let preview = model.preview {
+                NotesPreviewView(model: model, preview: preview, commands: commands)
+                    .transition(.kopiOverlay)
             }
         }
-        .animation(KopiMotion.animation(KopiMotion.overlay, reduceMotion: reduceMotion), value: model.preview?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.preview != nil)
     }
 }
 
@@ -298,11 +312,22 @@ private struct PanelFocusEffect: ViewModifier {
     @ObservedObject var passwords: PasswordsViewModel
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var focused: Bool {
-        model.preview != nil || model.editor != nil || model.newItemDraft != nil || notes.preview != nil || passwords.draft != nil
+        model.showsWelcome || model.preview != nil || model.editor != nil || model.newItemDraft != nil || notes.preview != nil || passwords.draft != nil
     }
+    /// A changing blur is computed anew for every frame, which the graphics chips of Intel
+    /// Macs are not made for. There it is simply switched.
+    private static var blurAnimation: Animation? {
+        #if arch(x86_64)
+        nil
+        #else
+        .easeOut(duration: 0.18)
+        #endif
+    }
+
     func body(content: Content) -> some View {
         content
-            .blur(radius: focused && !reduceTransparency ? 7 : 0)
+            .blur(radius: focused && !reduceTransparency && !model.savesPower ? 7 : 0)
+            .animation(Self.blurAnimation, value: focused)
             .allowsHitTesting(!focused)
             .accessibilityHidden(focused)
     }

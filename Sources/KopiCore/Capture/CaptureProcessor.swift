@@ -52,9 +52,13 @@ public actor CaptureProcessor {
     /// A single decodable image file is an image, including clipboard screenshot
     /// URLs. Mixed file selections stay together as files. Otherwise file references
     /// take priority over alternate flavours, followed by image bytes, links and text.
+    ///
+    /// Spreadsheets and word processors add a picture of the copied cells or text; there
+    /// the text is the content. Several separate pieces of text stay together as text.
     public nonisolated static func kind(of snapshot: PasteboardSnapshot) -> ClipboardItemKind? {
         if !fileURLs(in: snapshot).isEmpty { return imageFileURL(in: snapshot) == nil ? .files : .image }
-        if imageFlavour(in: snapshot) != nil { return .image }
+        if imageFlavour(in: snapshot) != nil, !isIllustratedText(snapshot) { return .image }
+        if separatePieces(in: snapshot) != nil { return .text }
         if urlString(in: snapshot) != nil { return .link }
         if hasRichFlavour(in: snapshot) { return .richText }
         if plainText(in: snapshot) != nil { return .text }
@@ -164,7 +168,8 @@ public actor CaptureProcessor {
             data,
             kind: .image,
             fileExtension: flavour.fileExtension,
-            createdAt: capturedAt
+            createdAt: capturedAt,
+            leased: true
         )
         return ClipboardItemInsertion(
             kind: .image,
@@ -256,6 +261,9 @@ public actor CaptureProcessor {
               UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
         else { return nil }
         if isPrivateAppStorage(url) || imageFlavour(in: snapshot) != nil { return url }
+        // A very large picture stays a file card: importing it would hold all of it in
+        // memory, and keep a second copy of it on disk.
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maximumImportedImageSize { return nil }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(source) > 0, CGImageSourceGetType(source) != nil
         else { return nil }
@@ -303,11 +311,47 @@ public actor CaptureProcessor {
         return value
     }
 
+    /// The copied text. Some applications put every selected row on the clipboard as an
+    /// item of its own, and all of them belong to the copy.
     static func plainText(in snapshot: PasteboardSnapshot) -> String? {
-        let type = ClipboardRepresentationKind.plainText.pasteboardType
-        guard let text = snapshot.string(for: type), !text.isEmpty else { return nil }
-        return text
+        if let pieces = separatePieces(in: snapshot) { return pieces.joined(separator: "\n") }
+        return snapshot.string(for: ClipboardRepresentationKind.plainText.pasteboardType).flatMap { $0.isEmpty ? nil : $0 }
     }
+
+    /// The text of every item of a copy of several things of the same sort, such as the
+    /// rows of a list, or `nil` when the copy is one thing. Items that offer different
+    /// types are alternative forms of a single copy and are not joined. A link adds its
+    /// address, which a single link keeps in a flavour of its own.
+    private static func separatePieces(in snapshot: PasteboardSnapshot) -> [String]? {
+        let items = snapshot.items.filter { !$0.isEmpty }
+        guard items.count > 1, let types = items.first.map({ Set($0.flavours.map(\.type)) }),
+              items.allSatisfy({ Set($0.flavours.map(\.type)) == types }) else { return nil }
+        let pieces = items.compactMap { item -> String? in
+            let text = item.string(for: ClipboardRepresentationKind.plainText.pasteboardType)
+            let link = item.string(for: ClipboardRepresentationKind.link.pasteboardType)
+            guard let text, let link, text != link else { return text ?? link }
+            return "\(text) \(link)"
+        }
+        return pieces.count > 1 ? pieces : nil
+    }
+
+    /// Formatted text that comes with a picture of itself in the same item. A picture
+    /// copied from a web page also carries HTML, but no text of its own, or only its
+    /// address.
+    static func isIllustratedText(_ snapshot: PasteboardSnapshot) -> Bool {
+        snapshot.items.contains { item in
+            guard ClipboardRepresentationKind.allCases.contains(where: { $0.isImage && item.hasData(for: $0.pasteboardType) }),
+                  item.hasData(for: ClipboardRepresentationKind.html.pasteboardType) || item.hasData(for: ClipboardRepresentationKind.rtf.pasteboardType),
+                  let text = item.string(for: ClipboardRepresentationKind.plainText.pasteboardType)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty
+            else { return false }
+            let isAddress = !text.contains(where: \.isWhitespace) && URL(string: text)?.scheme != nil
+            return !isAddress
+        }
+    }
+
+    /// Largest image file that is imported rather than referenced.
+    static let maximumImportedImageSize = 100 * 1024 * 1024
 
     static func hasRichFlavour(in snapshot: PasteboardSnapshot) -> Bool {
         snapshot.data(for: ClipboardRepresentationKind.html.pasteboardType) != nil

@@ -44,6 +44,18 @@ public enum RadialSelection {
     }
 }
 
+/// What letting go of the shortcut means.
+public enum RadialHold {
+    /// Longest press that counts as a tap.
+    public static let tapDuration: TimeInterval = 0.3
+
+    /// Letting go takes the selected card. After a mere tap nothing can be selected yet, and
+    /// closing at once looked as if the wheel had not opened at all, so it stays open.
+    public static func staysOpen(after duration: TimeInterval, hasSelection: Bool) -> Bool {
+        !hasSelection && duration < tapDuration
+    }
+}
+
 public enum RadialTrigger: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
     case optionSpace, controlOptionSpace, optionR
     public var id: String { rawValue }

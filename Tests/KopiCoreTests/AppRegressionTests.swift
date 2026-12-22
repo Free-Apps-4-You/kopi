@@ -914,7 +914,7 @@ struct AppRegressionTests {
 }
 
 @MainActor
-private struct AppFixture {
+struct AppFixture {
     let capture: CaptureHarness
     let search: ClipboardSearchController
     let notes: NotesTabViewModel
@@ -943,7 +943,12 @@ private struct AppFixture {
             captureStatus: capture.status,
             settings: settings,
             notes: notes,
-            previews: PreviewStore(store: capture.workspace.store, processor: capture.processor)
+            previews: PreviewStore(store: capture.workspace.store, processor: capture.processor),
+            // Never the vault of the person running the tests.
+            passwords: PasswordsViewModel(vault: PasswordVault(
+                url: capture.workspace.root.appendingPathComponent("Passwords/vault.json"),
+                authentication: TestVaultAuthentication()
+            ))
         )
     }
 }

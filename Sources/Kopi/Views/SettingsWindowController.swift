@@ -24,9 +24,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.window = window
         Task { await model.load() }
         let needsReveal = !window.isVisible || window.isMiniaturized
+        // Asked for from the panel, which leaves the application in front active, so the
+        // window is ordered above it whatever macOS makes of the activation.
         NSApp.activate()
         guard needsReveal else {
-            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            window.makeKey()
             return
         }
         if window.isMiniaturized { window.deminiaturize(nil) }
@@ -36,8 +39,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : environment.settings.settings.animationSpeed.openingDuration
         window.alphaValue = duration > 0 ? 0 : 1
         window.setFrame(duration > 0 ? destination.offsetBy(dx: 0, dy: -8) : destination, display: false)
-        window.makeKeyAndOrderFront(nil)
-        WindowTransition.animate(window.contentView, opening: true, fromTop: false, duration: duration)
+        window.orderFrontRegardless()
+        window.makeKey()
+        WindowTransition.animate(window.contentView, opening: true, fromTop: false, duration: duration,
+                                 inDepth: environment.settings.settings.usesDepthEffects)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)

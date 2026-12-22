@@ -115,6 +115,20 @@ public struct ClipboardItemDetail: Sendable, Hashable, Identifiable, Codable {
         representation(.plainText)?.text
     }
 
+    /// What copying without formatting produces: the text, the address of a link, or the
+    /// paths of copied files. An image has none.
+    public var pasteableText: String? {
+        switch summary.kind {
+        case .text, .richText, .link:
+            guard let text = editableText, !text.isEmpty else { return nil }
+            return text
+        case .files:
+            return fileReferences.isEmpty ? nil : fileReferences.map(\.path).joined(separator: "\n")
+        case .image:
+            return nil
+        }
+    }
+
     /// Current stored text, for the editor.
     public var editableText: String? {
         if let text = plainText { return text }

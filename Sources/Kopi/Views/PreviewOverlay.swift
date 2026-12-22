@@ -2,40 +2,49 @@ import SwiftUI
 import KopiCore
 
 /// Larger preview of one card, opened with Space.
+///
+/// It is handed the preview it shows. Reading it from the model would leave nothing to show
+/// while the closed preview is still on its way out.
 struct PreviewOverlay: View {
     @ObservedObject var model: PanelViewModel
+    let preview: PanelViewModel.PreviewState
     let commands: PanelCommands
     @Environment(\.colorSchemeContrast) private var contrast
     @StateObject private var zoom = PanelState<CGFloat>(1)
 
     var body: some View {
-        if let preview = model.preview {
-            GeometryReader { proxy in
-                let size = focusSize(preview, available: proxy.size)
-                ZStack {
-                    OverlayBackdrop { model.closePreview() }
-                    OverlaySurface {
-                        VStack(alignment: .leading, spacing: 10) {
-                            PreviewCloseBar { model.closePreview() }
-                            if preview.detail?.summary.kind == .image, !preview.isLoading, preview.error == nil {
-                                image(preview)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
-                                ScrollView {
-                                    content(preview)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
+        GeometryReader { proxy in
+            let size = focusSize(preview, available: proxy.size)
+            let origin = model.previewOrigin
+                .flatMap { PointerInPanel.unitPoint($0, in: proxy.frame(in: .global), surface: size) }
+                .map { UnitPoint(x: $0.x, y: $0.y) }
+            ZStack {
+                OverlayBackdrop { model.closePreview() }
+                OverlaySurface {
+                    VStack(alignment: .leading, spacing: 10) {
+                        PreviewCloseBar { model.closePreview() }
+                        if preview.detail?.summary.kind == .image, !preview.isLoading, preview.error == nil {
+                            image(preview)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView {
+                                content(preview)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            Divider().overlay(KopiTheme.border(contrast: contrast))
-                            actions(preview)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
+                        Divider().overlay(KopiTheme.border(contrast: contrast))
+                        actions(preview)
                     }
-                    .frame(width: size.width, height: size.height)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.kopiOverlayOrigin, origin)
+                .frame(width: size.width, height: size.height)
+                .modifier(TurnOnChange(value: preview.itemID, direction: { _, _ in model.previewTurn }, degrees: 30, travel: 60))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        // Another picture starts out whole, not at the last one's magnification.
+        .onChange(of: preview.itemID) { zoom.value = 1 }
     }
 
     private func focusSize(_ preview: PanelViewModel.PreviewState, available: CGSize) -> CGSize {
@@ -45,15 +54,15 @@ struct PreviewOverlay: View {
         let detail = preview.detail
         let summary = detail?.summary ?? model.summary(for: preview.itemID)
         if let detail, (detail.summary.kind == .text || detail.summary.kind == .richText),
-           ClipboardColor.parse(detail.plainText ?? "") != nil {
+           ClipboardColor.parse(preview.text) != nil {
             return CGSize(width: min(360, max(180, available.width - 48)),
                           height: min(270, max(122, available.height - 48)))
         }
         if detail?.summary.kind == .richText, let document = model.previews.richText(for: preview.itemID) {
             return FocusPreviewSizing.richText(document, available: available)
         }
-        let text = preview.error ?? detail?.plainText ?? summary?.excerpt ?? "Loading…"
-        return FocusPreviewSizing.text(text, available: available)
+        let text = preview.error ?? (detail == nil ? nil : preview.text) ?? summary?.excerpt ?? "Loading…"
+        return FocusPreviewSizing.text(text, isCode: preview.code != nil && preview.error == nil, available: available)
     }
 
     @ViewBuilder
@@ -66,19 +75,25 @@ struct PreviewOverlay: View {
                 .foregroundStyle(.secondary)
         } else if let detail = preview.detail {
             if (detail.summary.kind == .text || detail.summary.kind == .richText),
-               let color = ClipboardColor.parse(detail.plainText ?? "") {
+               let color = ClipboardColor.parse(preview.text) {
                 ColorInspector(color: color) { await model.copyColorValue($0) }
             } else {
                 switch detail.summary.kind {
                 case .text:
                     if let code = preview.code {
-                        CodeText(text: detail.plainText ?? detail.summary.excerpt, highlight: code, size: 12)
+                        CodeText(text: preview.text, highlight: code, size: 12)
                             .textSelection(.enabled)
                     } else {
-                        Text(detail.plainText ?? detail.summary.excerpt)
+                        Text(preview.text)
                             .font(.system(size: 13))
                             .lineSpacing(2)
                             .textSelection(.enabled)
+                    }
+                    if preview.isTextCut {
+                        Text("Showing the beginning of a long text. Copying includes all of it.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 10)
                     }
                 case .richText:
                     richText(detail)

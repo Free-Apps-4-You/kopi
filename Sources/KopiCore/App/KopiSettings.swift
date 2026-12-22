@@ -64,9 +64,17 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     public var appearance: AppearancePreference
     public var animationSpeed: AnimationSpeed
     public var usesCompactCards: Bool
+    /// Tilting cards, turning tabs and the swing of the panel. Reduce Motion in macOS
+    /// switches all of it off whatever this says.
+    public var usesDepthEffects: Bool
+    /// The introduction was shown. Settings written before there was one belong to somebody
+    /// who knows Kopi already.
+    public var hasSeenWelcome: Bool
     public var isCapturePaused: Bool
     /// Opt in to importing content copied before the app was launched.
     public var capturesClipboardOnLaunch: Bool
+    /// Leaves out copies marked as passwords or as temporary content.
+    public var skipsConfidentialCopies: Bool
     /// Bundle identifiers excluded from capture.
     public var excludedApplications: [String]
     /// Apple Notes folders included in the Notes tab.
@@ -85,8 +93,11 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         appearance: AppearancePreference = .system,
         animationSpeed: AnimationSpeed = .normal,
         usesCompactCards: Bool = false,
+        usesDepthEffects: Bool = true,
+        hasSeenWelcome: Bool = false,
         isCapturePaused: Bool = false,
         capturesClipboardOnLaunch: Bool = false,
+        skipsConfidentialCopies: Bool = true,
         excludedApplications: [String] = [],
         notesFolderIDs: [String] = [],
         notesFoldersConfigured: Bool = false
@@ -101,33 +112,44 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         self.appearance = appearance
         self.animationSpeed = animationSpeed
         self.usesCompactCards = usesCompactCards
+        self.usesDepthEffects = usesDepthEffects
+        self.hasSeenWelcome = hasSeenWelcome
         self.isCapturePaused = isCapturePaused
         self.capturesClipboardOnLaunch = capturesClipboardOnLaunch
+        self.skipsConfidentialCopies = skipsConfidentialCopies
         self.excludedApplications = excludedApplications
         self.notesFolderIDs = notesFolderIDs
         self.notesFoldersConfigured = notesFoldersConfigured || !notesFolderIDs.isEmpty
     }
 
     /// Decoded field by field so a stored value written by an earlier build keeps
-    /// working after a new setting is added — or an old one is removed.
+    /// working after a new setting is added — or an old one is removed. A single value
+    /// this build cannot read falls back to its default; it never takes the others, such
+    /// as the excluded applications, with it.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        func value<Value: Decodable>(_ key: CodingKeys, default fallback: Value) -> Value {
+            (try? container.decodeIfPresent(Value.self, forKey: key)) ?? fallback
+        }
         let defaults = KopiSettings()
-        radialTrigger = try container.decodeIfPresent(RadialTrigger.self, forKey: .radialTrigger) ?? .optionSpace
-        radialEnabled = try container.decodeIfPresent(Bool.self, forKey: .radialEnabled) ?? true
-        hotkey = try container.decodeIfPresent(HotkeyDefinition.self, forKey: .hotkey) ?? defaults.hotkey
-        isHotkeyEnabled = try container.decodeIfPresent(Bool.self, forKey: .isHotkeyEnabled) ?? defaults.isHotkeyEnabled
-        hoverReveal = try container.decodeIfPresent(HoverReveal.self, forKey: .hoverReveal) ?? defaults.hoverReveal
-        dismissesOnOutsideClick = try container.decodeIfPresent(Bool.self, forKey: .dismissesOnOutsideClick) ?? defaults.dismissesOnOutsideClick
-        launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
-        appearance = try container.decodeIfPresent(AppearancePreference.self, forKey: .appearance) ?? defaults.appearance
-        animationSpeed = try container.decodeIfPresent(AnimationSpeed.self, forKey: .animationSpeed) ?? defaults.animationSpeed
-        usesCompactCards = try container.decodeIfPresent(Bool.self, forKey: .usesCompactCards) ?? defaults.usesCompactCards
-        isCapturePaused = try container.decodeIfPresent(Bool.self, forKey: .isCapturePaused) ?? defaults.isCapturePaused
-        capturesClipboardOnLaunch = try container.decodeIfPresent(Bool.self, forKey: .capturesClipboardOnLaunch) ?? false
-        excludedApplications = try container.decodeIfPresent([String].self, forKey: .excludedApplications) ?? []
-        notesFolderIDs = try container.decodeIfPresent([String].self, forKey: .notesFolderIDs) ?? []
-        notesFoldersConfigured = try container.decodeIfPresent(Bool.self, forKey: .notesFoldersConfigured) ?? !notesFolderIDs.isEmpty
+        radialTrigger = value(.radialTrigger, default: defaults.radialTrigger)
+        radialEnabled = value(.radialEnabled, default: defaults.radialEnabled)
+        hotkey = value(.hotkey, default: defaults.hotkey)
+        isHotkeyEnabled = value(.isHotkeyEnabled, default: defaults.isHotkeyEnabled)
+        hoverReveal = value(.hoverReveal, default: defaults.hoverReveal)
+        dismissesOnOutsideClick = value(.dismissesOnOutsideClick, default: defaults.dismissesOnOutsideClick)
+        launchAtLogin = value(.launchAtLogin, default: defaults.launchAtLogin)
+        appearance = value(.appearance, default: defaults.appearance)
+        animationSpeed = value(.animationSpeed, default: defaults.animationSpeed)
+        usesCompactCards = value(.usesCompactCards, default: defaults.usesCompactCards)
+        usesDepthEffects = value(.usesDepthEffects, default: defaults.usesDepthEffects)
+        hasSeenWelcome = value(.hasSeenWelcome, default: true)
+        isCapturePaused = value(.isCapturePaused, default: defaults.isCapturePaused)
+        capturesClipboardOnLaunch = value(.capturesClipboardOnLaunch, default: defaults.capturesClipboardOnLaunch)
+        skipsConfidentialCopies = value(.skipsConfidentialCopies, default: defaults.skipsConfidentialCopies)
+        excludedApplications = value(.excludedApplications, default: [])
+        notesFolderIDs = value(.notesFolderIDs, default: [])
+        notesFoldersConfigured = value(.notesFoldersConfigured, default: !notesFolderIDs.isEmpty)
     }
 
     /// The shortcut to register, or `nil` when the user turned the hotkey off.

@@ -19,13 +19,21 @@ struct SourceAppFilter: View {
             ForEach(model.sourceApplications, id: \.bundleIdentifier) { app in
                 if let identifier = app.bundleIdentifier {
                     Button { model.setSourceApp(identifier) } label: {
-                        Label(app.kopiDisplayName ?? identifier,
-                              systemImage: model.sourceAppBundleIdentifier == identifier ? "checkmark" : "app")
+                        Label {
+                            Text((model.sourceAppBundleIdentifier == identifier ? "✓ " : "") + (app.kopiDisplayName ?? identifier))
+                        } icon: {
+                            if let icon = AppIcons.menuImage(for: identifier) { Image(nsImage: icon) } else { Image(systemName: "app") }
+                        }
                     }
                 }
             }
         } label: {
-            Label(selectedName, systemImage: "app")
+            Label {
+                Text(selectedName)
+            } icon: {
+                if let icon = AppIcons.menuImage(for: model.sourceAppBundleIdentifier) { Image(nsImage: icon) }
+                else { Image(systemName: "square.grid.2x2") }
+            }
                 .lineLimit(1).truncationMode(.tail)
         }
         .menuStyle(.borderlessButton)

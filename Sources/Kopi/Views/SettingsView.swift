@@ -7,13 +7,13 @@ struct SettingsView: View {
     @ObservedObject private var settings: KopiSettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
-    @StateObject private var selectedTab = PanelState<SettingsTab>(.opening)
+    @StateObject private var selectedTab: PanelState<SettingsTab>
     @FocusState private var focusedField: Field?
     private var tab: SettingsTab { selectedTab.value }
 
     private enum Field: Hashable { case bundleID }
 
-    private enum SettingsTab: String, CaseIterable, Identifiable {
+    enum SettingsTab: String, CaseIterable, Identifiable {
         case opening = "Opening", history = "History", privacy = "Privacy", notes = "Notes", shortcuts = "Shortcuts"
         var id: String { rawValue }
         var symbol: String {
@@ -27,8 +27,9 @@ struct SettingsView: View {
         }
     }
 
-    init(model: SettingsViewModel) {
+    init(model: SettingsViewModel, tab: SettingsTab = .opening) {
         self.model = model
+        _selectedTab = StateObject(wrappedValue: PanelState(tab))
         self.settings = model.settings
     }
 
@@ -116,7 +117,7 @@ struct SettingsView: View {
             )) {
                 ForEach(RadialTrigger.allCases) { Text($0.title).tag($0) }
             }.disabled(!settings.settings.radialEnabled)
-            detail("Hold \(settings.settings.radialTrigger.title) to open at your pointer. Move toward a card and release the key to copy. Return to the center or press Esc to cancel.")
+            detail("Hold \(settings.settings.radialTrigger.title) to open at your pointer. Move toward a card and release the key to copy, or tap the shortcut to keep the wheel open and click a card. Return to the center or press Esc to cancel.")
             detail("Recent clips only. Scroll or use ← → for older clips. Use ↑ ↓, Tab, or 1–8 to select, and Return to confirm. Images include previews.")
             Button("Open radial clipboard") { model.showRadial() }
                 .disabled(!settings.settings.radialEnabled)
@@ -161,6 +162,13 @@ struct SettingsView: View {
             )) {
                 ForEach(AppearancePreference.allCases) { Text($0.displayName).tag($0) }
             }.pickerStyle(.segmented)
+            Toggle("3D effects", isOn: Binding(
+                get: { settings.settings.usesDepthEffects }, set: { model.setDepthEffects($0) }
+            ))
+            .disabled(reduceMotion)
+            detail(reduceMotion
+                   ? "Off because Reduce Motion is on in macOS System Settings."
+                   : "Cards lean toward the pointer, and the panel, tabs and previews move in depth.")
             Toggle("Compact cards", isOn: Binding(
                 get: { settings.settings.usesCompactCards }, set: { model.setCompactCards($0) }
             ))
@@ -183,12 +191,12 @@ struct SettingsView: View {
                 )) {
                     ForEach(HistoryRetention.allCases) { Text($0.displayName).tag($0) }
                 }.pickerStyle(.segmented)
-                detail("Current session clears on quit. Pinned and collected cards always stay.")
+                detail("Current session clears on quit. Forever keeps cards until you delete them. Pinned and collected cards always stay.")
                 Divider().padding(.vertical, 3)
                 Toggle("Pause saving copies", isOn: Binding(
                     get: { settings.settings.isCapturePaused }, set: { model.setCapturePaused($0) }
                 ))
-                detail("Stops automatic capture. Your saved cards, manual additions, and copy actions remain available.")
+                detail("Stops automatic capture. Anything copied while paused is never saved, even after you resume. Your saved cards, manual additions, and copy actions remain available.")
                 Divider().padding(.vertical, 3)
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
@@ -219,6 +227,12 @@ struct SettingsView: View {
 
     private var privacySection: some View {
         SectionBox("Your data stays on this Mac") {
+            Toggle("Skip passwords and temporary copies", isOn: Binding(
+                get: { settings.settings.skipsConfidentialCopies },
+                set: { model.setSkipsConfidentialCopies($0) }
+            ))
+            detail("Password managers and some other apps mark what they copy as confidential. Kopi does not read or save those copies.")
+            Divider()
             Toggle("Import the current clipboard when Kopi starts", isOn: Binding(
                 get: { settings.settings.capturesClipboardOnLaunch },
                 set: { model.setCapturesClipboardOnLaunch($0) }
@@ -282,12 +296,16 @@ struct SettingsView: View {
 
     private var shortcutReference: some View {
         SectionBox("In Kopi") {
-            shortcut("Copy selected card", "⌘C")
-            shortcut("Copy selected card", "↩")
+            shortcut("Select a card", "← → ↑ ↓")
+            shortcut("Copy selected card", "↩ or ⌘C")
+            shortcut("Copy without formatting", "⇧⌘C")
             shortcut("Preview selected card", "Space")
             shortcut("Edit selected card", "⌘E")
             shortcut("Pin selected clipboard card", "⌘P")
             shortcut("Copy a numbered card", "⌘1–9")
+            shortcut("Open selected link or file", "⌘O")
+            shortcut("Delete selected card", "⌘⌫")
+            shortcut("Undo a deletion", "⌘Z")
             shortcut("Close preview or panel", "Esc")
             detail("While editing, shortcuts stay with the editor. Unsaved changes are protected before leaving.")
         }

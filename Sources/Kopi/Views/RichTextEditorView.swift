@@ -38,7 +38,7 @@ struct RichTextEditorView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
-            let document = RichTextCoding.document(from: textView.attributedString())
+            let document = RichTextCoding.editedDocument(from: textView.attributedString())
             lastEmitted = document
             self.document.wrappedValue = document
         }

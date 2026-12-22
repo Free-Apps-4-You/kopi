@@ -98,10 +98,15 @@ struct PanelKeyBindingsTests {
             hasVisibleCard: true,
             visibleCardCount: 2
         )) == .none)
-        // A shortcut with more than the command key is left alone.
+        // Shift asks for the plain text; any other combination is left alone.
         #expect(PanelKeyBindings.action(for: PanelKeyEvent(
             keyCode: PanelKeyBindings.cKeyCode,
             modifiers: [.command, .shift],
+            hasVisibleCard: true
+        )) == .copySelectionAsPlainText)
+        #expect(PanelKeyBindings.action(for: PanelKeyEvent(
+            keyCode: PanelKeyBindings.cKeyCode,
+            modifiers: [.command, .option],
             hasVisibleCard: true
         )) == .none)
     }

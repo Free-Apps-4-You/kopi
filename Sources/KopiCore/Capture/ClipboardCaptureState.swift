@@ -74,7 +74,7 @@ public enum ClipboardCaptureOutcome: Sendable, Hashable {
     case unchanged(changeCount: Int)
     /// The change is Kopi's own write, so it created no card.
     case ownCopy(itemID: ClipboardItemID, changeCount: Int)
-    /// Capture was switched off, so the change was left for the next run.
+    /// Capture was switched off, so the clipboard was not looked at.
     case paused(ClipboardCapturePause)
     /// Reading is refused by the system.
     case blocked(ClipboardCaptureBlock)
@@ -83,6 +83,8 @@ public enum ClipboardCaptureOutcome: Sendable, Hashable {
     case rejectedSnapshot(changeCount: Int)
     /// The source application is on the exclusion list.
     case excludedApp(changeCount: Int)
+    /// The copy is marked as a password or as temporary content, so it was not read.
+    case confidential(changeCount: Int)
     /// The pasteboard held nothing Kopi understands.
     case unsupported(changeCount: Int)
     /// Content preparation or storage failed. The failed generation is not retried.
@@ -113,6 +115,7 @@ public enum ClipboardCaptureOutcome: Sendable, Hashable {
              .ownCopy(_, let changeCount),
              .rejectedSnapshot(let changeCount),
              .excludedApp(let changeCount),
+             .confidential(let changeCount),
              .unsupported(let changeCount),
              .failed(let changeCount, _):
             changeCount

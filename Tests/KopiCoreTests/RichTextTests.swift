@@ -84,10 +84,14 @@ struct RichTextTests {
 
         let detail = try #require(await workspace.store.detail(for: inserted.itemID))
         #expect(detail.representation(.link)?.text == "https://example.com/new?x=1")
-        #expect(detail.plainText == "New target")
+        // The label titles the link where formatting is pasted; plain text stays an address
+        // that can be used.
+        #expect(detail.plainText == "https://example.com/new?x=1")
+        #expect(detail.summary.label == "New target")
         #expect(detail.summary.primaryURL?.absoluteString == "https://example.com/new?x=1")
         let html = try #require(detail.representation(.html)?.text)
         #expect(html.contains("https://example.com/new?x=1"))
+        #expect(html.contains("New target"))
         #expect(detail.plainText != "https://example.com/old")
     }
 

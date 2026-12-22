@@ -63,7 +63,8 @@ final class AppEnvironment {
 
         let settings = KopiSettingsStore()
         let assetStore = try AssetStore(rootDirectory: try AssetStore.defaultRootDirectory())
-        let store = try HistoryStore(path: databaseURL(for: assetStore).path, assetStore: assetStore)
+        let opened = try HistoryStore.openRecovering(path: databaseURL(for: assetStore).path, assetStore: assetStore)
+        let store = opened.store
         let captureStatus = ClipboardCaptureStatus()
         let processor = CaptureProcessor(assetStore: assetStore)
         let service = ClipboardService(
@@ -71,7 +72,7 @@ final class AppEnvironment {
             pasteboard: NSPasteboardAccess(),
             processor: processor,
             lifecycle: WorkspaceLifecycleObserver(),
-            frontmostApp: WorkspaceFrontmostAppProvider(),
+            frontmostApp: PanelAwareFrontmostApp(),
             status: captureStatus,
             excludedApplications: settings.settings.exclusion
         )
@@ -89,7 +90,7 @@ final class AppEnvironment {
             notes: notesModel,
             previews: previews
         )
-        return AppEnvironment(
+        let environment = AppEnvironment(
             settings: settings,
             assetStore: assetStore,
             store: store,
@@ -103,6 +104,10 @@ final class AppEnvironment {
             previews: previews,
             panelModel: panelModel
         )
+        if let damaged = opened.damagedFile {
+            environment.startupNotice = "Your history file was damaged. Kopi started a new one and kept the old file as \(damaged.lastPathComponent)."
+        }
+        return environment
     }
 
     /// A throwaway environment for the showcase renderer: its own database, asset
@@ -174,34 +179,54 @@ final class AppEnvironment {
     func start() async {
         do {
             let session = try await store.beginSession()
-            if session.recoveredFromInterruptedExit {
+            if session.recoveredFromInterruptedExit, startupNotice == nil {
                 startupNotice = "Kopi closed unexpectedly last time. History rules were applied again."
             }
-            do { _ = try await store.repairImageFileCards(using: processor) }
-            catch { startupNotice = "Some earlier image files could not be restored. New copies will still be captured." }
-            await service.setExcludedApplications(settings.settings.exclusion)
-            await service.setCapturePaused(settings.settings.isCapturePaused)
+            await assetStore.clearTemporaryFiles()
+            // Cards whose time ran out while Kopi was closed never appear.
+            _ = try? await store.runCleanup(trigger: .startup)
+            await applyToService(settings.settings)
             await service.start(captureExistingClipboard: settings.settings.capturesClipboardOnLaunch)
-            await maintenance.start()
+            await maintenance.start { [weak panelModel] in await panelModel?.historyDidChange() }
             await panelModel.warmUp()
         } catch {
             startupNotice = "Kopi could not open its history: \(error.localizedDescription)"
         }
     }
 
+    /// Upkeep of what earlier runs left behind. It can take a while with a large history,
+    /// so it runs once copies are already being captured and the panel can be opened.
+    func tidyUp() async {
+        // The first import of HTML loads the system's web engine, which was measured at a
+        // quarter of a second. Better now than while the panel shows its first web copy.
+        _ = RichTextCoding.document(fromHTML: "<p>Kopi</p>")
+        do {
+            if try await store.repairImageFileCards(using: processor) > 0 { panelModel.historyDidChange() }
+        } catch {
+            panelModel.queueStatus("Some earlier image files could not be restored. New copies will still be captured.")
+        }
+        guard !store.hasDamagedHistoryAside else { return }
+        // The age leaves files alone that another running copy of Kopi is just storing.
+        _ = try? await store.sweepAssetDirectory(minimumAge: 300)
+    }
+
     /// Ends the session, which is what clears "Current session" history on a normal quit.
     func shutdown() async {
         await service.stop()
         await maintenance.stop()
+        await panelModel.finishPendingDeletion()
         _ = try? await store.endSession()
     }
 
     /// Applies the parts of the settings that live in the service.
     func apply(settings updated: KopiSettings) {
-        Task { [service] in
-            await service.setExcludedApplications(updated.exclusion)
-            await service.setCapturePaused(updated.isCapturePaused)
-        }
+        Task { await applyToService(updated) }
+    }
+
+    private func applyToService(_ settings: KopiSettings) async {
+        await service.setExcludedApplications(settings.exclusion)
+        await service.setSkipsConfidentialCopies(settings.skipsConfidentialCopies)
+        await service.setCapturePaused(settings.isCapturePaused)
     }
 
     /// Clear History, either after a confirmation of its own or from Settings, which
@@ -209,6 +234,7 @@ final class AppEnvironment {
     func clearHistory(withConfirmation: Bool) {
         Task { @MainActor in
             if withConfirmation {
+                NSApp.activate()
                 let alert = NSAlert()
                 alert.messageText = "Clear clipboard history?"
                 alert.informativeText = "Unpinned cards are removed. Pinned and collected cards are kept."

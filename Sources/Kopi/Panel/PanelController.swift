@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 import KopiCore
@@ -9,6 +10,8 @@ import KopiCore
 /// weakly, so the hosted view never keeps its own window alive.
 struct PanelCommands: Sendable {
     var copy: @MainActor (ClipboardItemID) -> Void
+    var open: @MainActor (ClipboardItemID) -> Void = { _ in }
+    var reveal: @MainActor (ClipboardItemID) -> Void = { _ in }
     var dismiss: @MainActor () -> Void
     var openSettings: @MainActor () -> Void
 }
@@ -24,15 +27,16 @@ final class PanelController: NSObject {
     private var panel: KopiPanel?
     private var placement: PanelPlacement?
     private var keyMonitor: Any?
-    private var resignObserver: (any NSObjectProtocol)?
     private var globalClickMonitor: Any?
     private var paddingClickMonitor: Any?
     private var previousApplication: NSRunningApplication?
-    private var openedAt: Date?
     private var isOpening = false
     private var isClosing = false
     private var visibilityGeneration = UUID()
     private var presentationIntent = WindowPresentationIntent()
+    private var authenticationSubscription: AnyCancellable?
+    private var keyboardWatch = KeyboardWatch()
+    private var dismissCompletions: [@MainActor () -> Void] = []
     var isPointerOverMenuBarItem: (() -> Bool)?
 
     /// Called after the panel becomes visible or is dismissed, so the hover monitor can
@@ -43,6 +47,16 @@ final class PanelController: NSObject {
         self.model = model
         self.service = service
         self.settings = settings
+        super.init()
+        // macOS takes the keyboard to ask for Touch ID or a password, and then returns it to
+        // the application in front, which is not Kopi.
+        authenticationSubscription = model.passwords.$isBusy
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.confirmKeyboard() }
+            }
     }
 
     var isVisible: Bool { isOpening || (!isClosing && (panel?.isVisible ?? false)) }
@@ -53,14 +67,50 @@ final class PanelController: NSObject {
         _ = ensurePanel()
     }
 
+    /// Draws the loaded cards once while nobody is waiting, so the first opening is as
+    /// quick as every later one.
+    ///
+    /// A window only prepares its drawing when it is on screen. This one is shown for a
+    /// moment beyond the edge of every display, fully transparent, and never takes the
+    /// keyboard.
+    func prerender() {
+        guard !isVisible, !isClosing, let panel else { return }
+        let generation = visibilityGeneration
+        position(panel)
+        let edge = NSScreen.screens.map(\.frame.minX).min() ?? 0
+        panel.setFrameOrigin(NSPoint(x: edge - panel.frame.width - 1000, y: panel.frame.minY))
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
+        CATransaction.flush()
+        // An opening that began meanwhile has placed and shown the panel itself.
+        guard visibilityGeneration == generation else { return }
+        panel.orderOut(nil)
+        panel.alphaValue = 1
+    }
+
     // MARK: - Opening and closing
 
+    /// The shortcut and the menu bar item. A panel that is on screen but has lost the
+    /// keyboard is brought back rather than closed: whoever asks for Kopi wants to see it.
     func toggle() {
-        if isVisible {
-            dismiss()
+        if isVisible, isOpening || panel?.isKeyWindow == true {
+            dismiss(reason: "toggled")
         } else {
-            open()
+            summon(from: "shortcut or menu bar")
         }
+    }
+
+    /// Opens the panel, or brings back one that is already open without the keyboard.
+    private func summon(from source: String) {
+        guard isVisible else {
+            open(from: source)
+            return
+        }
+        PanelDiagnostics.event("Brought back from \(source)")
+        panel?.present()
+        focusSearchField()
     }
 
     /// Opens the panel from the hot key or the menu bar item.
@@ -69,14 +119,22 @@ final class PanelController: NSObject {
     /// been published before that, so SwiftUI commits the content's reset state while
     /// the panel is still hidden. Once the shell is front, the reveal token starts the
     /// content's entrance.
-    func open() {
-        guard !isVisible, presentationIntent.requestPanel() else { return }
-        PanelDiagnostics.event("Opening panel")
+    func open(from source: String = "application") {
+        guard !isVisible else {
+            summon(from: source)
+            return
+        }
+        guard presentationIntent.requestPanel() else {
+            PanelDiagnostics.event("Not opened from \(source): Settings is about to open")
+            return
+        }
+        PanelDiagnostics.event("Opening from \(source)")
         let generation = UUID()
         visibilityGeneration = generation
         isOpening = true
         isClosing = false
         captureFrontmostApplication()
+        keyboardWatch = KeyboardWatch()
         model.panelDidOpen()
         let panel = ensurePanel()
         position(panel)
@@ -89,21 +147,25 @@ final class PanelController: NSObject {
             let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             let duration = reducedMotion ? 0 : settings.settings.animationSpeed.openingDuration
             panel.alphaValue = 1
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKeyAndOrderFront(nil)
-            openedAt = Date()
+            // Before the animation, which finishes at once under Reduce Motion: the entrance
+            // has to have begun before it can be over.
             model.panelDidReveal()
+            // Started before the window is ordered front: the other way round, the finished
+            // panel could be on screen for one frame before it began to unfold.
+            WindowTransition.animate(panel.contentView, opening: true, fromTop: true, duration: duration, sourceWidth: placement?.triggerRect.width,
+                                     inDepth: settings.settings.usesDepthEffects) { [weak self] in
+                guard let self, self.visibilityGeneration == generation else { return }
+                self.isOpening = false
+                self.model.entranceDidFinish(token: self.model.revealToken)
+                self.confirmKeyboard()
+            }
+            panel.present()
             focusSearchField()
             // Reassert after status-menu tracking and the field editor have settled.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.visibilityGeneration == generation, self.isVisible else { return }
                 panel.makeKey()
                 self.focusSearchField()
-            }
-            WindowTransition.animate(panel.contentView, opening: true, fromTop: true, duration: duration, sourceWidth: placement?.triggerRect.width) { [weak self] in
-                guard let self, self.visibilityGeneration == generation else { return }
-                self.isOpening = false
-                self.model.entranceDidFinish(token: self.model.revealToken)
             }
         }
     }
@@ -112,17 +174,24 @@ final class PanelController: NSObject {
     /// over the trigger area, so the frontmost application is whichever one the user
     /// was working in.
     func openFromHover() {
-        guard !isVisible else { return }
-        open()
+        summon(from: "notch")
     }
 
-    func dismiss(restoreFocus: Bool = true) {
+    /// The keyboard can be elsewhere at two moments when losing it does not close the panel:
+    /// while it is still unfolding, and while macOS asks for authentication. Afterwards the
+    /// panel has to have it.
+    private func confirmKeyboard() {
+        guard let panel, isVisible, !isOpening, !panel.isKeyWindow, NSApp.keyWindow == nil else { return }
+        PanelDiagnostics.event("Taking the keyboard back")
+        panel.present()
+        focusSearchField()
+    }
+
+    func dismiss(restoreFocus: Bool = true, reason: String = "closed") {
+        PanelDiagnostics.event("Closing: \(reason)")
         if model.hasActiveEditor {
-            let restoreAfterPrompt = restoreFocus || !NSApp.isActive
-            if !NSApp.isActive { captureFrontmostApplication() }
-            NSApp.activate(ignoringOtherApps: true)
-            panel?.makeKeyAndOrderFront(nil)
-            model.requestLeavingEditor { [weak self] in self?.performDismiss(restoreFocus: restoreAfterPrompt) }
+            panel?.present()
+            model.requestLeavingEditor { [weak self] in self?.performDismiss(restoreFocus: true) }
             return
         }
         performDismiss(restoreFocus: restoreFocus)
@@ -161,7 +230,10 @@ final class PanelController: NSObject {
 
     private func performDismiss(restoreFocus: Bool, completion: (@MainActor () -> Void)? = nil) {
         KopiTooltipPresenter.shared.hideAll()
-        guard let panel else { completion?(); return }
+        // Kept across a dismissal that replaces this one: Settings waits for the panel to be
+        // gone, and opening Kopi stays blocked until it has been told.
+        if let completion { dismissCompletions.append(completion) }
+        guard let panel else { finishDismissal(); return }
         let wasPresented = isOpening || isClosing || panel.isVisible
         let generation = UUID()
         visibilityGeneration = generation
@@ -171,7 +243,8 @@ final class PanelController: NSObject {
         model.panelDidClose()
         if restoreFocus { self.restoreFocus() }
         let duration = !wasPresented || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : settings.settings.animationSpeed.closingDuration
-        WindowTransition.animate(panel.contentView, opening: false, fromTop: true, duration: duration, sourceWidth: placement?.triggerRect.width)
+        WindowTransition.animate(panel.contentView, opening: false, fromTop: true, duration: duration, sourceWidth: placement?.triggerRect.width,
+                                 inDepth: settings.settings.usesDepthEffects)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
             panel.animator().alphaValue = 0
@@ -184,9 +257,15 @@ final class PanelController: NSObject {
                 panel.alphaValue = 1
                 self.isClosing = false
                 self.onVisibilityChange?(false)
-                completion?()
+                self.finishDismissal()
             }
         }
+    }
+
+    private func finishDismissal() {
+        let completions = dismissCompletions
+        dismissCompletions = []
+        completions.forEach { $0() }
     }
 
     private func focusSearchField() {
@@ -210,10 +289,37 @@ final class PanelController: NSObject {
             do {
                 _ = try await service.copyToPasteboard(itemID)
                 model.selectForPaste(itemID)
+                model.markCopied(itemID)
                 model.showStatus("Copied to clipboard")
             } catch {
                 model.report(error: error)
             }
+        }
+    }
+
+    /// ⌘O: opens a link in the browser, or a file in its application, and gets out of
+    /// the way.
+    func open(_ itemID: ClipboardItemID) {
+        Task { @MainActor in
+            let targets = await model.openTargets(of: itemID)
+            guard !targets.isEmpty else {
+                model.showStatus("Only links and files that still exist can be opened")
+                return
+            }
+            dismiss(restoreFocus: false, reason: "opened the card")
+            targets.forEach { NSWorkspace.shared.open($0) }
+        }
+    }
+
+    func revealInFinder(_ itemID: ClipboardItemID) {
+        Task { @MainActor in
+            let targets = await model.openTargets(of: itemID)
+            guard !targets.isEmpty else {
+                model.showStatus("The original file is no longer there")
+                return
+            }
+            dismiss(restoreFocus: false, reason: "showed the card in Finder")
+            NSWorkspace.shared.activateFileViewerSelecting(targets)
         }
     }
 
@@ -224,7 +330,11 @@ final class PanelController: NSObject {
         previousApplication = application
     }
 
+    /// The application in front stayed active while the panel was open, and gets the
+    /// keyboard back by itself. Only if Kopi became active on the way, for example for its
+    /// Settings window, does it have to step back, and not while that window is still open.
     private func restoreFocus() {
+        guard NSApp.isActive, !NSApp.windows.contains(where: { $0 !== panel && $0.isVisible && $0.canBecomeMain }) else { return }
         guard let application = previousApplication,
               !application.isTerminated,
               application.processIdentifier != ProcessInfo.processInfo.processIdentifier
@@ -240,6 +350,8 @@ final class PanelController: NSObject {
         panel.delegate = self
         let commands = PanelCommands(
             copy: { [weak self] itemID in self?.copy(itemID) },
+            open: { [weak self] itemID in self?.open(itemID) },
+            reveal: { [weak self] itemID in self?.revealInFinder(itemID) },
             dismiss: { [weak self] in self?.dismiss() },
             openSettings: { [weak self] in self?.model.onSettingsRequested?() }
         )
@@ -269,17 +381,6 @@ final class PanelController: NSObject {
                 return consumed ? nil : event
             }
         }
-        if resignObserver == nil {
-            resignObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didResignActiveNotification,
-                object: NSApp,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.applicationDidResignActive()
-                }
-            }
-        }
         installClickMonitors()
     }
 
@@ -288,10 +389,6 @@ final class PanelController: NSObject {
             NSEvent.removeMonitor(keyMonitor)
         }
         keyMonitor = nil
-        if let resignObserver {
-            NotificationCenter.default.removeObserver(resignObserver)
-        }
-        resignObserver = nil
         removeClickMonitors()
     }
 
@@ -350,7 +447,7 @@ final class PanelController: NSObject {
         guard isPointerOverMenuBarItem?() != true else { return }
         guard !pointerIsInsideNotch else { return }
         guard isVisible, settings.settings.dismissesOnOutsideClick else { return }
-        dismiss(restoreFocus: false)
+        dismiss(restoreFocus: false, reason: "clicked in another application")
     }
 
     /// Settings belongs to this process, so neither the global click monitor nor
@@ -366,8 +463,7 @@ final class PanelController: NSObject {
             // own event handling and must not accidentally dismiss a draft or reveal.
             guard window.delegate is SettingsWindowController else { return false }
             if model.section == .passwords, model.passwords.isBusy { return false }
-            PanelDiagnostics.event("Settings window clicked; dismissing clipboard panel")
-            dismiss(restoreFocus: false)
+            dismiss(restoreFocus: false, reason: "clicked in Settings")
             return false
         }
         guard event.window === panel else { return false }
@@ -376,20 +472,32 @@ final class PanelController: NSObject {
               placement?.containsSurface(point) != true else {
             return false
         }
-        dismiss(restoreFocus: true)
+        dismiss(restoreFocus: true, reason: "clicked beside the panel")
         return true
     }
 
-    /// Any click outside the panel in another application leaves Kopi inactive, which
-    /// is what an outside click means for a panel that floats above everything else.
-    private func applicationDidResignActive() {
+    /// The keyboard went somewhere else. Within Kopi, to Settings, a file chooser or an
+    /// alert, that is part of what the user is doing. In another application it depends on
+    /// whether the user went there; see ``KeyboardLoss``.
+    private func keyboardDidLeave() {
         KopiTooltipPresenter.shared.hideAll()
-        if model.section == .passwords && model.passwords.isBusy { return }
+        if model.section == .passwords, model.passwords.isBusy { return }
         model.passwords.lock()
-        guard settings.settings.dismissesOnOutsideClick, isPointerOverMenuBarItem?() != true else { return }
-        guard !isOpening, !pointerIsInsideNotch,
-              isVisible, let openedAt, Date().timeIntervalSince(openedAt) > 0.2 else { return }
-        dismiss(restoreFocus: false)
+        let generation = visibilityGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardWatch.settlingTime) { [weak self] in
+            guard let self, let panel = self.panel, self.visibilityGeneration == generation, self.isVisible, !self.isOpening,
+                  !panel.isKeyWindow, NSApp.keyWindow == nil else { return }
+            switch self.keyboardWatch.response(closesOnOutsideClick: self.settings.settings.dismissesOnOutsideClick) {
+            case .close:
+                guard !self.pointerIsInsideNotch, self.isPointerOverMenuBarItem?() != true else { return }
+                self.dismiss(restoreFocus: false, reason: "the user went to another application")
+            case .stay:
+                PanelDiagnostics.event("Staying open without the keyboard")
+            case .takeBack:
+                PanelDiagnostics.event("The application in front took the keyboard; taking it back")
+                panel.present()
+            }
+        }
     }
 
     /// The camera housing belongs to the reveal interaction even though it lies
@@ -402,6 +510,16 @@ final class PanelController: NSObject {
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         guard event.window === panel else { return false }
         if model.showsSavePrompt { return false }
+        // An input method that is composing text, as for Japanese or Chinese, owns every
+        // key: Return and Space confirm a choice there, and the arrows move through them.
+        if (panel?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+        if model.showsWelcome {
+            // Any key a new user is likely to press moves on.
+            guard [PanelKeyBindings.escapeKeyCode, PanelKeyBindings.returnKeyCode, PanelKeyBindings.keypadEnterKeyCode, PanelKeyBindings.spaceKeyCode]
+                .contains(event.keyCode) else { return false }
+            model.dismissWelcome()
+            return true
+        }
         if event.keyCode == 13, Self.modifiers(from: event.modifierFlags) == [.command] {
             dismiss(); return true
         }
@@ -444,6 +562,15 @@ final class PanelController: NSObject {
             case .togglePreview:
                 if notes.preview != nil { notes.closePreview() }
                 else if let note = notes.pasteTarget { Task { await notes.preparePreview(note) } }
+            case .moveSelection(let direction):
+                // Up and down stay with a preview, which may be scrolling.
+                if notes.preview != nil, direction == .up || direction == .down { return false }
+                notes.moveSelection(direction)
+            case .openSelection:
+                if let note = notes.pasteTarget {
+                    dismiss(restoreFocus: false, reason: "opened the note")
+                    Task { await notes.openInNotes(note) }
+                }
             case .editSelection: break
             case .copyVisibleCard(let position): Task { await notes.copyText(of: notes.filteredNotes[position - 1]) }
             case .dismiss: dismiss()
@@ -460,7 +587,8 @@ final class PanelController: NSObject {
             isTextEditing: isEditingText,
             hasVisibleCard: model.hasPasteTarget,
             visibleCardCount: model.visibleCards.count,
-            isCollectionShown: model.isShowingCollection
+            isCollectionShown: model.isShowingCollection,
+            canUndoDeletion: model.pendingDeletion != nil
         )
         switch PanelKeyBindings.action(for: keyEvent) {
         case .dismiss:
@@ -471,6 +599,17 @@ final class PanelController: NSObject {
             model.cancelEditor()
         case .copySelection:
             if let itemID = model.pasteTarget { copy(itemID) }
+        case .copySelectionAsPlainText:
+            if let itemID = model.pasteTarget { Task { await model.copyPlainText(itemID) } }
+        case .moveSelection(let direction):
+            model.moveSelection(direction)
+        case .deleteSelection:
+            // Holding the key down must not run through the whole history.
+            if !event.isARepeat, let itemID = model.pasteTarget { Task { await model.delete(itemID) } }
+        case .undoDeletion:
+            Task { await model.undoDeletion() }
+        case .openSelection:
+            if let itemID = model.pasteTarget { open(itemID) }
         case .togglePreview:
             if let itemID = model.pasteTarget {
                 Task { await model.openPreview(itemID) }
@@ -530,14 +669,13 @@ final class PanelController: NSObject {
 }
 
 extension PanelController: NSWindowDelegate {
+    func windowDidBecomeKey(_ notification: Notification) {
+        KeyboardOwner.shared.isKopi = true
+    }
+
     func windowDidResignKey(_ notification: Notification) {
-        if model.section == .passwords, model.passwords.isBusy { return }
-        // The Settings window or another application taking the keyboard while the panel
-        // is open belongs to the user's flow; only leaving Kopi dismisses the panel.
-        guard settings.settings.dismissesOnOutsideClick else { return }
-        guard !isOpening, !pointerIsInsideNotch else { return }
-        guard !NSApp.isActive, isPointerOverMenuBarItem?() != true else { return }
-        dismiss(restoreFocus: false)
+        KeyboardOwner.shared.isKopi = false
+        keyboardDidLeave()
     }
 }
 

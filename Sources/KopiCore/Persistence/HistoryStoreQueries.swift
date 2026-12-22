@@ -86,6 +86,11 @@ extension HistoryStore {
         )
     }
 
+    static func itemIDs(_ db: Database, where condition: String, arguments: StatementArguments = []) throws -> [ClipboardItemID] {
+        try String.fetchAll(db, sql: "SELECT id FROM clip_item WHERE \(condition)", arguments: arguments)
+            .map { ClipboardItemID(rawValue: $0) }
+    }
+
     static func encodeFileNames(_ names: [String]) -> String {
         guard !names.isEmpty, let data = try? JSONEncoder().encode(names), let json = String(data: data, encoding: .utf8) else {
             return "[]"
@@ -245,17 +250,20 @@ extension HistoryStore {
     /// This is the single path both capture and the collection use, so a card is
     /// always written the same way whichever way it was created. Collapsing matches
     /// unedited content of the same fingerprint; a collection insertion only matches
-    /// collected cards, while an ordinary capture also collapses onto a collected one.
+    /// collected cards, and an ordinary capture only history cards.
     static func insertItem(_ db: Database, _ insertion: ClipboardItemInsertion) throws -> HistoryInsertionResult {
         let fingerprint = insertion.fingerprint
-        let folded = ClipboardSearchText.folded(insertion.composedSearchText)
 
         if !insertion.carriesNoContent,
            let existing = try collapseCandidate(db, fingerprint: fingerprint, destination: insertion.destination, label: insertion.label) {
             if insertion.origin.isExternal {
                 try db.execute(
-                    sql: "UPDATE clip_item SET last_copied_at = ?, updated_at = ? WHERE row_id = ?",
+                    // Copying something again makes it part of the current session too.
+                    sql: """
+                    UPDATE clip_item SET session_id = COALESCE(?, session_id), last_copied_at = ?, updated_at = ? WHERE row_id = ?
+                    """,
                     arguments: [
+                        try currentSessionID(db)?.rawValue,
                         insertion.capturedAt.timeIntervalSinceReferenceDate,
                         insertion.capturedAt.timeIntervalSinceReferenceDate,
                         existing.rowID
@@ -268,6 +276,8 @@ extension HistoryStore {
         }
 
         let sessionID = try currentSessionID(db) ?? SessionID()
+        let searchText = insertion.composedSearchText
+        let folded = ClipboardSearchText.folded(searchText)
         try db.execute(
             sql: """
             INSERT INTO clip_item(
@@ -281,7 +291,7 @@ extension HistoryStore {
                 insertion.kind.rawValue,
                 insertion.label,
                 insertion.excerpt,
-                insertion.composedSearchText,
+                searchText,
                 folded,
                 fingerprint.rawValue,
                 insertion.url?.absoluteString,
@@ -313,9 +323,12 @@ extension HistoryStore {
     }
 
     /// The card an insertion of this content collapses onto: the newest unedited card
-    /// of the same fingerprint. A collection insertion only considers cards already on
-    /// the shelf. An explicitly supplied label must also match, so a labeled manual
-    /// addition cannot silently lose its label or rename another collected card.
+    /// of the same fingerprint. The shelf and history are kept apart: a collection
+    /// insertion only considers cards already on the shelf, and an ordinary copy only
+    /// history cards, so a fresh copy always shows up among the recent ones, which is all
+    /// the radial picker offers. An explicitly supplied label
+    /// must also match, so a labeled manual addition cannot silently lose its label or
+    /// rename another collected card.
     static func collapseCandidate(
         _ db: Database,
         fingerprint: ContentFingerprint,
@@ -328,9 +341,7 @@ extension HistoryStore {
             sql += " AND i.label = ?"
             arguments += [label]
         }
-        if destination.isCollection {
-            sql += " AND i.is_collection = 1"
-        }
+        sql += " AND i.is_collection = \(destination.isCollection ? 1 : 0)"
         sql += " ORDER BY i.last_copied_at DESC, i.row_id DESC LIMIT 1"
         return try ClipItemSummaryRow.fetchOne(db, sql: sql, arguments: arguments)
     }
@@ -395,11 +406,14 @@ extension HistoryStore {
         }
     }
 
+    /// Records an asset and that a card uses it. Content stored before under another name
+    /// moves to the file just written, which is known to be complete.
     static func registerAsset(_ db: Database, _ asset: AssetReference, itemID: ClipboardItemID, role: AssetReferenceRole) throws {
         try db.execute(
             sql: """
-            INSERT OR IGNORE INTO clip_asset(id, kind, relative_path, byte_count, content_hash, original_path, created_at)
+            INSERT INTO clip_asset(id, kind, relative_path, byte_count, content_hash, original_path, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET relative_path = excluded.relative_path WHERE kind = excluded.kind
             """,
             arguments: [
                 asset.id.rawValue,
@@ -417,10 +431,21 @@ extension HistoryStore {
         )
     }
 
+    /// Whether a link's plain text is its address rather than a title of its own. Links
+    /// edited by earlier versions may hold their label instead, which was never meant to
+    /// be what pasting them produces.
+    static func plainTextFollowsAddress(_ text: String?, of row: ClipItemSummaryRow) -> Bool {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return true }
+        return text == row.primaryURL || text == row.label
+    }
+
+    /// The flavours an edited card is copied as. A link's title is what rich-text
+    /// applications show; plain text always stays the content itself.
     static func rebuiltRepresentations(
         kind: ClipboardItemKind,
         text: String,
         url: URL?,
+        linkTitle: String? = nil,
         richText: RichTextDocument?
     ) -> [ClipboardRepresentation] {
         switch kind {
@@ -438,10 +463,10 @@ extension HistoryStore {
             guard let url else {
                 return [ClipboardRepresentation(kind: .plainText, payload: .text(text))]
             }
-            let label = text.isEmpty ? url.absoluteString : text
-            let document = richText ?? RichTextDocument(runs: [RichTextDocument.Run(text: label, linkURL: url)])
+            let plain = text.isEmpty ? url.absoluteString : text
+            let document = richText ?? RichTextDocument(runs: [RichTextDocument.Run(text: linkTitle ?? plain, linkURL: url)])
             return [
-                ClipboardRepresentation(kind: .plainText, payload: .text(label)),
+                ClipboardRepresentation(kind: .plainText, payload: .text(plain)),
                 ClipboardRepresentation(kind: .link, payload: .text(url.absoluteString)),
                 ClipboardRepresentation(kind: .html, payload: .text(document.html())),
                 ClipboardRepresentation(kind: .rtf, payload: .data(document.rtf()))
@@ -453,41 +478,36 @@ extension HistoryStore {
 
     // MARK: - Deleting and retention
 
+    private static let deletionBatchSize = 500
+
     static func deleteItems(_ db: Database, itemIDs: [ClipboardItemID]) throws -> AssetGarbageCollection {
         guard !itemIDs.isEmpty else { return AssetGarbageCollection() }
-        let ids = itemIDs.map(\.rawValue)
-        let placeholders = databaseQuestionMarks(count: ids.count)
-        try db.execute(
-            sql: "DELETE FROM clip_item_search WHERE rowid IN (SELECT row_id FROM clip_item WHERE id IN (\(placeholders)))",
-            arguments: StatementArguments(ids)
-        )
-        try db.execute(
-            sql: "DELETE FROM clip_item WHERE id IN (\(placeholders))",
-            arguments: StatementArguments(ids)
-        )
+        // In batches, so clearing a very long history cannot run into SQLite's limit on
+        // the number of arguments of one statement.
+        for start in stride(from: 0, to: itemIDs.count, by: deletionBatchSize) {
+            let ids = itemIDs[start..<min(start + deletionBatchSize, itemIDs.count)].map(\.rawValue)
+            let placeholders = databaseQuestionMarks(count: ids.count)
+            try db.execute(
+                sql: "DELETE FROM clip_item_search WHERE rowid IN (SELECT row_id FROM clip_item WHERE id IN (\(placeholders)))",
+                arguments: StatementArguments(ids)
+            )
+            try db.execute(sql: "DELETE FROM clip_item WHERE id IN (\(placeholders))", arguments: StatementArguments(ids))
+        }
         try clearOwnCopyIfDeleted(db, itemIDs: itemIDs)
         return try collectUnreferencedAssets(db)
     }
 
-    /// Assets that no card references any more, and that no pinned card protects.
+    /// Assets that no card references any more. A pinned card protects its assets by
+    /// referencing them, so nothing here can belong to one.
     static func collectUnreferencedAssets(_ db: Database) throws -> AssetGarbageCollection {
-        let candidates = try ClipAssetRow.fetchAll(
+        let doomed = try ClipAssetRow.fetchAll(
             db,
-            sql: "SELECT * FROM clip_asset WHERE id NOT IN (SELECT asset_id FROM clip_asset_reference)"
+            sql: "SELECT * FROM clip_asset WHERE NOT EXISTS (SELECT 1 FROM clip_asset_reference r WHERE r.asset_id = clip_asset.id)"
         )
-        guard !candidates.isEmpty else { return AssetGarbageCollection() }
-
-        let references = try ClipAssetReferenceRow.fetchAll(db, sql: ClipAssetReferenceRow.ledgerSelect)
-        let ledger = AssetLedger(references: references.map(\.ledgerReference))
-        let unreferenced = Set(ledger.unreferencedAssets(among: candidates.map { AssetID(rawValue: $0.id) }))
-        let doomed = candidates.filter { unreferenced.contains(AssetID(rawValue: $0.id)) && !ledger.isProtected(AssetID(rawValue: $0.id)) }
         guard !doomed.isEmpty else { return AssetGarbageCollection() }
-
-        let ids = doomed.map(\.id)
-        try db.execute(
-            sql: "DELETE FROM clip_asset WHERE id IN (\(databaseQuestionMarks(count: ids.count)))",
-            arguments: StatementArguments(ids)
-        )
+        for asset in doomed {
+            try db.execute(sql: "DELETE FROM clip_asset WHERE id = ?", arguments: [asset.id])
+        }
         return AssetGarbageCollection(
             assetIDs: doomed.map { AssetID(rawValue: $0.id) },
             relativePaths: doomed.map(\.relativePath)
@@ -502,30 +522,19 @@ extension HistoryStore {
         now: Date,
         sessionID: SessionID?
     ) throws -> (HistoryCleanupReport, AssetGarbageCollection) {
-        let expired: [ClipItemSummaryRow]
-        switch retention {
-        case .currentSession:
+        let unprotected = "is_pinned = 0 AND is_collection = 0"
+        let itemIDs: [ClipboardItemID]
+        if retention.isSessionScoped {
             if let sessionID {
-                expired = try ClipItemSummaryRow.fetchAll(
-                    db,
-                    sql: ClipItemSummaryRow.summarySelect + " WHERE i.is_pinned = 0 AND i.is_collection = 0 AND i.session_id <> ?",
-                    arguments: [sessionID.rawValue]
-                )
+                itemIDs = try Self.itemIDs(db, where: "\(unprotected) AND session_id <> ?", arguments: [sessionID.rawValue])
             } else {
-                expired = try ClipItemSummaryRow.fetchAll(
-                    db,
-                    sql: ClipItemSummaryRow.summarySelect + " WHERE i.is_pinned = 0 AND i.is_collection = 0"
-                )
+                itemIDs = try Self.itemIDs(db, where: unprotected)
             }
-        case .sevenDays, .thirtyDays:
-            let cutoff = retention.expirationCutoff(now: now) ?? now
-            expired = try ClipItemSummaryRow.fetchAll(
-                db,
-                sql: ClipItemSummaryRow.summarySelect + " WHERE i.is_pinned = 0 AND i.is_collection = 0 AND i.last_copied_at < ?",
-                arguments: [cutoff.timeIntervalSinceReferenceDate]
-            )
+        } else if let cutoff = retention.expirationCutoff(now: now) {
+            itemIDs = try Self.itemIDs(db, where: "\(unprotected) AND last_copied_at < ?", arguments: [cutoff.timeIntervalSinceReferenceDate])
+        } else {
+            itemIDs = []
         }
-        let itemIDs = expired.map { ClipboardItemID(rawValue: $0.id) }
         let garbage = try deleteItems(db, itemIDs: itemIDs)
         let report = HistoryCleanupReport(
             trigger: trigger,

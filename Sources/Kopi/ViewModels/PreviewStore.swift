@@ -25,6 +25,8 @@ final class PreviewStore {
         @Published fileprivate(set) var payload: Payload?
         fileprivate var pixelSizeLimit = 0
         fileprivate var fingerprint: ContentFingerprint?
+        /// The beginning of a formatted text, ready to be drawn on its card.
+        fileprivate(set) var cardText: RichCardText?
 
         var image: CGImage? {
             if case .image(let image, _)? = payload { return image }
@@ -54,6 +56,10 @@ final class PreviewStore {
     private let entryLimit: Int
     private let byteLimit: Int
     private var entries: [ClipboardItemID: Entry] = [:]
+    /// Evicted entries a card still holds. Scrolling back to that card has to fill the
+    /// entry it observes; a new one would leave the card blank.
+    private var evicted: [ClipboardItemID: WeakEntry] = [:]
+    private struct WeakEntry { weak var entry: Entry? }
     private var order: [ClipboardItemID] = []
     private var inFlight: [ClipboardItemID: Request] = [:]
 
@@ -79,7 +85,7 @@ final class PreviewStore {
             touch(itemID)
             return entry
         }
-        let entry = Entry()
+        let entry = evicted.removeValue(forKey: itemID)?.entry ?? Entry()
         entries[itemID] = entry
         touch(itemID)
         return entry
@@ -89,6 +95,7 @@ final class PreviewStore {
         inFlight[itemID] = nil
         entries[itemID]?.fingerprint = nil
         entries[itemID]?.pixelSizeLimit = 0
+        entries[itemID]?.cardText = nil
         entries[itemID]?.payload = nil
     }
 
@@ -106,11 +113,15 @@ final class PreviewStore {
         }
 
         let payload: Payload?
+        var cardText: RichCardText?
         switch item.kind {
         case .image:
             payload = await imagePayload(for: item.id, maxPixelSize: maxPixelSize)
         case .richText:
             payload = await richTextPayload(for: item.id)
+            if case .richText(let document)? = payload {
+                cardText = await Task.detached(priority: .userInitiated) { RichCardText(document) }.value
+            }
         case .text:
             payload = await code.highlight(text: item.excerpt, sourceApp: item.sourceApp).map(Payload.code)
         case .link, .files:
@@ -120,6 +131,7 @@ final class PreviewStore {
               entries[item.id] === entry else { return }
         // A retry must remain possible if an image/record failed to load.
         guard payload != nil || item.kind == .text || item.kind == .link || item.kind == .files else { return }
+        entry.cardText = cardText
         entry.payload = payload
         entry.fingerprint = item.fingerprint
         entry.pixelSizeLimit = requiredSize
@@ -152,12 +164,15 @@ final class PreviewStore {
             // A single oversized preview is not retained either.
             order.removeFirst()
             if let entry = entries.removeValue(forKey: oldest) {
+                entry.cardText = nil
                 entry.payload = nil
                 entry.fingerprint = nil
                 entry.pixelSizeLimit = 0
+                evicted[oldest] = WeakEntry(entry: entry)
             }
             inFlight[oldest] = nil
         }
+        if evicted.count > entryLimit { evicted = evicted.filter { $0.value.entry != nil } }
     }
 
     private func imagePayload(for itemID: ClipboardItemID, maxPixelSize: Int) async -> Payload? {
@@ -170,8 +185,11 @@ final class PreviewStore {
 
     private func richTextPayload(for itemID: ClipboardItemID) async -> Payload? {
         guard let detail = try? await store.detail(for: itemID) else { return nil }
-        if let data = detail.representation(.rtf)?.data, let document = RichTextCoding.document(fromRTF: data) {
-            return .richText(document)
+        if let data = detail.representation(.rtf)?.data {
+            // Reading RTF does not need the main thread, and doing it there made scrolling
+            // through formatted cards stutter. Only HTML has to be imported on it.
+            let document = await Task.detached(priority: .userInitiated) { RichTextCoding.document(fromRTF: data) }.value
+            if let document { return .richText(document) }
         }
         if let html = detail.representation(.html)?.text, let document = RichTextCoding.document(fromHTML: html) {
             return .richText(document)

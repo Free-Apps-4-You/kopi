@@ -109,6 +109,7 @@ struct OverlaySurface<Content: View>: View {
                 radius: KopiTheme.Elevation.overlayRadius,
                 y: KopiTheme.Elevation.overlayY
             )
+            .modifier(RiseFromPanel())
     }
 }
 

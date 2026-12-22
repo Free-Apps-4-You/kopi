@@ -27,11 +27,13 @@ struct CollectionScopeTests {
         #expect(try await workspace.store.count(scope: .collection) == 1)
         #expect(try await workspace.store.count(scope: .pinned) == 1)
 
-        // A collected card keeps collapsing on fresh copies of the same content, so
-        // an ordinary capture never turns into a second card.
+        // A fresh copy of the same content is a history card of its own; the shelf stays
+        // as it is, and copying it once more does not add a third card.
         let recopied = try await workspace.store.insert(textInsertion("collected card"))
-        #expect(recopied.didCreateItem == false)
-        #expect(try await workspace.store.count(scope: .collection) == 1)
+        #expect(recopied.didCreateItem)
+        #expect(recopied.summary.isCollection == false)
+        #expect(try await workspace.store.insert(textInsertion("collected card")).itemID == recopied.itemID)
+        #expect(try await workspace.store.page(HistoryQuery(scope: .collection)).itemIDs == [collected.itemID])
 
         _ = try await workspace.store.setCollection(false, for: collected.itemID)
         let emptied = try await workspace.store.page(HistoryQuery(scope: .collection))

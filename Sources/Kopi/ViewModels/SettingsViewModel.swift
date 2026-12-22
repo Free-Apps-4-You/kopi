@@ -45,6 +45,10 @@ final class SettingsViewModel: ObservableObject {
         retention = (try? await store.retention()) ?? .default
         statistics = try? await store.statistics()
         launchAtLoginStatus = LaunchAtLogin.status
+        // The login item can also be switched off in System Settings.
+        if LaunchAtLogin.isSupported, settings.settings.launchAtLogin != launchAtLoginStatus.isOn {
+            settings.update { $0.launchAtLogin = launchAtLoginStatus.isOn }
+        }
         runningApplications = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular }
             .compactMap { application in
@@ -88,16 +92,23 @@ final class SettingsViewModel: ObservableObject {
         settings.update { $0.capturesClipboardOnLaunch = enabled }
     }
 
+    func setSkipsConfidentialCopies(_ skips: Bool) {
+        settings.update { $0.skipsConfidentialCopies = skips }
+    }
+
     func setExcludedApplications(_ identifiers: [String]) {
         settings.update { $0.excludedApplications = identifiers.sorted() }
-        environment.apply(settings: settings.settings)
     }
 
     func addExcludedApplication(_ identifier: String) {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var identifiers = settings.settings.excludedApplications
-        guard !identifiers.contains(trimmed) else { return }
+        guard !identifiers.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+            newExcludedApplication = ""
+            show("\(trimmed) is excluded already")
+            return
+        }
         identifiers.append(trimmed)
         setExcludedApplications(identifiers)
         newExcludedApplication = ""
@@ -158,6 +169,10 @@ final class SettingsViewModel: ObservableObject {
         settings.update { $0.usesCompactCards = compact }
     }
 
+    func setDepthEffects(_ enabled: Bool) {
+        settings.update { $0.usesDepthEffects = enabled }
+    }
+
     func setCapturePaused(_ paused: Bool) {
         settings.update { $0.isCapturePaused = paused }
     }
@@ -166,6 +181,8 @@ final class SettingsViewModel: ObservableObject {
 
     func resetSettings() {
         settings.reset()
+        // The login item is registered with macOS, not stored with the settings.
+        if LaunchAtLogin.status.isOn { launchAtLoginStatus = LaunchAtLogin.setEnabled(false) }
         isConfirmingReset = false
         show("Settings reset")
     }

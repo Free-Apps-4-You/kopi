@@ -21,6 +21,18 @@ final class NotesTabViewModel: ObservableObject {
     }
 
     @Published var selection: NotesNoteID?
+    /// The note a key press moved to, which the grid brings into view.
+    @Published private(set) var scrollRequest: ScrollRequest?
+    /// Cards per row, reported by the grid.
+    var gridColumns = 4
+    /// The side a neighbouring note's preview turns in from.
+    private(set) var previewTurn = 0.0
+
+    struct ScrollRequest: Equatable {
+        let noteID: NotesNoteID
+        let token = UUID()
+    }
+
     var pasteTarget: NotesNoteMetadata? {
         preview?.metadata ?? filteredNotes.first(where: { $0.id == selection }) ?? filteredNotes.first
     }
@@ -391,6 +403,22 @@ final class NotesTabViewModel: ObservableObject {
     func closePreview() {
         previewRequestID = UUID()
         preview = nil
+    }
+
+    /// Moves the selection with the arrow keys. In a preview, the neighbouring note is
+    /// previewed instead.
+    func moveSelection(_ direction: GridDirection) {
+        let current = pasteTarget.flatMap { target in
+            preview == nil && selection == nil ? nil : filteredNotes.firstIndex { $0.id == target.id }
+        }
+        guard let index = direction.destination(from: current, count: filteredNotes.count, columns: gridColumns) else { return }
+        let note = filteredNotes[index]
+        guard note.id != (preview?.id ?? selection) else { return }
+        selection = note.id
+        scrollRequest = ScrollRequest(noteID: note.id)
+        guard preview != nil else { return }
+        previewTurn = direction == .left || direction == .up ? -1 : 1
+        Task { await preparePreview(note) }
     }
 
     @discardableResult

@@ -13,6 +13,10 @@ struct RadialView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var entrance = PanelState(false)
 
+    private var movesInDepth: Bool { state.usesDepthEffects && !reduceMotion }
+    private static let wheelAnchor = UnitPoint(x: RadialGeometry.wheelCenterX / RadialGeometry.windowWidth,
+                                               y: RadialGeometry.wheelCenterY / RadialGeometry.windowHeight)
+
     private var shown: Bool { entrance.value && state.presented }
     private var action: String { "copy" }
     private let wheelSize = RadialGeometry.outerRadius * 2
@@ -24,18 +28,21 @@ struct RadialView: View {
                 .shadow(color: .black.opacity(0.2), radius: 20, y: 9)
                 .frame(width: wheelSize, height: wheelSize).position(x: RadialGeometry.wheelCenterX, y: RadialGeometry.wheelCenterY)
                 .allowsHitTesting(false)
-            ForEach(Array(state.items.enumerated()), id: \.element.id) { index, item in
-                segment(item, index: index)
+            ZStack {
+                ForEach(Array(state.items.enumerated()), id: \.element.id) { index, item in
+                    segment(item, index: index)
+                }
             }
+            // The wheel turns to its other side for older or newer cards.
+            .modifier(TurnOnChange(value: state.shownPage, direction: { $1 > $0 ? 1 : -1 }, degrees: 42, travel: 0, isCentred: true, center: Self.wheelAnchor))
             center.position(x: RadialGeometry.wheelCenterX, y: RadialGeometry.wheelCenterY)
             dock.position(x: RadialGeometry.wheelCenterX,
                           y: state.controlsY).zIndex(3)
 
         }
         .frame(width: RadialGeometry.windowWidth, height: RadialGeometry.windowHeight)
-        .scaleEffect(shown ? 1 : 0.94,
-                     anchor: UnitPoint(x: RadialGeometry.wheelCenterX / RadialGeometry.windowWidth,
-                                       y: RadialGeometry.wheelCenterY / RadialGeometry.windowHeight))
+        .scaleEffect(shown ? 1 : (movesInDepth ? 0.82 : 0.94), anchor: Self.wheelAnchor)
+        .turned(shown || !movesInDepth ? 0 : 38, axis: (x: 1, y: 0, z: 0), anchor: Self.wheelAnchor)
         .opacity(shown ? 1 : 0)
         .animation(reduceMotion ? nil : (state.presented ? .spring(response: 0.28, dampingFraction: 0.86) : .easeOut(duration: 0.1)), value: shown)
         .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.82), value: state.selected)
@@ -48,6 +55,7 @@ struct RadialView: View {
             if requested > state.controlsY { state.controlsY = requested }
         }
         .onAppear { entrance.value = true }
+        .environment(\.kopiDepthEnabled, state.usesDepthEffects)
     }
 
     private func segment(_ item: ClipboardItemSummary, index: Int) -> some View {
@@ -158,7 +166,8 @@ struct RadialView: View {
             .padding(5).background(KopiTheme.surface, in: Capsule())
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
             .shadow(color: .black.opacity(0.1), radius: 10, y: 4)
-            Text(state.selectedItem == nil ? "\(state.trigger.title)  ·  Scroll / ← → older  ·  Esc cancel" : "Release to \(action)  ·  Return confirms  ·  Center cancels")
+            Text(state.selectedItem == nil ? "\(state.trigger.title)  ·  Scroll / ← → older  ·  Esc cancel"
+                 : "\(state.isLatched ? "Click" : "Release") to \(action)  ·  Return confirms  ·  Center cancels")
                 .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)

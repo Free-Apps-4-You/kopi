@@ -3,13 +3,15 @@ import KopiCore
 
 struct NewItemComposerView: View {
     @ObservedObject var model: PanelViewModel
+    /// Handed over, so it is still there while the closed composer is on its way out.
+    let draft: NewItemDraft
     @StateObject private var isTargeted = PanelState(false)
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case label, link }
 
     var body: some View {
-        if let draft = model.newItemDraft {
+        Group {
             GeometryReader { proxy in
                 ZStack {
                     OverlayBackdrop { model.cancelNewItem() }
