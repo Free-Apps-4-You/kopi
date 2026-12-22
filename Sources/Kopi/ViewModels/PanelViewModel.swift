@@ -21,8 +21,9 @@ final class PanelViewModel: ObservableObject {
         /// What the cards were loaded for, without the page. A reload of the same question
         /// is a refresh, which keeps as many cards as the user had scrolled through.
         fileprivate var question: HistoryQuery?
-        /// The search these cards are the answer to. The field may be ahead of it already.
-        var searchText: String { question?.searchText ?? "" }
+        /// The words these cards were found by, without conditions such as `app:Safari`. The
+        /// field may be ahead of them already.
+        var searchText: String { question.map { SearchSyntax($0.text).text } ?? "" }
 
         var hasMore: Bool { items.count < totalCount }
         var isEmpty: Bool { hasLoaded && items.isEmpty && error == nil && !isLoading }
@@ -136,7 +137,10 @@ final class PanelViewModel: ObservableObject {
     @Published private(set) var expandedItemID: ClipboardItemID?
     @Published private(set) var presentation: PanelPresentation = .grid
     @Published private(set) var preview: PreviewState?
-    @Published private(set) var editor: EditorState?
+    @Published private(set) var editor: EditorState? {
+        // Its fields had the keyboard, which goes back to the search field.
+        didSet { if oldValue != nil, editor == nil { focusRequest += 1 } }
+    }
     @Published private(set) var newItemDraft: NewItemDraft? {
         didSet { if oldValue != nil, newItemDraft == nil { pendingNewItemMode = nil; focusRequest += 1 } }
     }
@@ -178,8 +182,30 @@ final class PanelViewModel: ObservableObject {
     @Published private(set) var listToken = 0
     /// Cards per row, reported by the grid, which is what up and down move by.
     var gridColumns = 4
-    /// The last card deleted here, until undoing it is no longer offered.
-    private(set) var pendingDeletion: DeletedClipboardItem?
+    /// Cards chosen to be handled together.
+    @Published var marks = CardMarks()
+    /// Folders of the collection, and the one on show.
+    @Published var folders: [ClipFolder] = []
+    @Published private(set) var selectedFolderID: ClipFolderID?
+    /// A folder being created or changed.
+    @Published var folderDraft: FolderDraft? {
+        didSet { if oldValue != nil, folderDraft == nil { focusRequest += 1 } }
+    }
+    /// A text with blanks that are being filled in.
+    @Published var templateDraft: TemplateDraft? {
+        didSet { if oldValue != nil, templateDraft == nil { focusRequest += 1 } }
+    }
+    /// Two texts held against each other.
+    @Published var comparison: ComparisonState?
+    @Published var showsRecentlyDeleted = false
+    let recentlyDeleted: RecentlyDeletedModel
+    let pasteQueue: PasteQueueModel
+    /// Choosing a card pastes it instead of only copying it.
+    @Published private(set) var pastesDirectly = false
+
+    /// The cards deleted last, until undoing it is no longer offered.
+    private(set) var pendingDeletions: [DeletedClipboardItem] = []
+    var canUndoDeletion: Bool { !pendingDeletions.isEmpty }
     private var deletionTask: Task<Void, Never>?
     /// How long a deletion can be undone.
     static let undoWindow = Duration.seconds(10)
@@ -187,10 +213,10 @@ final class PanelViewModel: ObservableObject {
     /// Set by the window layer: the Notes section offers Settings for folder selection.
     var onSettingsRequested: (() -> Void)?
 
-    private let store: HistoryStore
-    private let service: ClipboardService
+    let store: HistoryStore
+    let service: ClipboardService
     private let search: ClipboardSearchController
-    private let settings: KopiSettingsStore
+    let settings: KopiSettingsStore
     let notes: NotesTabViewModel
     let passwords: PasswordsViewModel
     let previews: PreviewStore
@@ -234,7 +260,10 @@ final class PanelViewModel: ObservableObject {
         self.notes = notes
         self.passwords = passwords
         self.previews = previews
+        self.recentlyDeleted = RecentlyDeletedModel(store: store)
+        self.pasteQueue = PasteQueueModel(store: store, service: service, captureStatus: captureStatus)
         self.captureState = captureStatus.state
+        self.pastesDirectly = settings.settings.pastesDirectly
         self.showsCloseButton = !settings.settings.dismissesOnOutsideClick
         self.usesCompactCards = settings.settings.usesCompactCards
         self.usesDepthEffects = KopiDepth.isAllowed(bySetting: settings.settings.usesDepthEffects)
@@ -259,8 +288,15 @@ final class PanelViewModel: ObservableObject {
                     self?.showsCloseButton = !updated.dismissesOnOutsideClick
                     self?.usesCompactCards = updated.usesCompactCards
                     self?.usesDepthEffects = KopiDepth.isAllowed(bySetting: updated.usesDepthEffects)
+                    self?.pastesDirectly = updated.pastesDirectly
                 }
             }
+        recentlyDeleted.onRestore = { [weak self] restored in
+            guard let self, !restored.isEmpty else { return }
+            self.pendingDeletions.removeAll { restored.contains($0.id) }
+            await self.reloadAll()
+            self.showStatus(restored.count == 1 ? "Restored" : "Restored \(restored.count) cards")
+        }
         captureSubscription = captureStatus.$state
             .removeDuplicates()
             .sink { [weak self] state in
@@ -294,10 +330,31 @@ final class PanelViewModel: ObservableObject {
     /// collect the clipboard and a drop land on the grid.
     var isShowingCollection: Bool { section.showsClipboardCards && source == .collection }
 
-    /// Card Return and the command shortcuts act on: the selection, or the first card.
+    /// The card every key and command acts on: the one being previewed, otherwise the
+    /// selected one, otherwise the first. It is always a card the user can see.
     var pasteTarget: ClipboardItemID? {
         guard section.showsClipboardCards else { return nil }
-        return selection ?? visibleCards.first?.id
+        if let preview { return preview.itemID }
+        let cards = visibleCards
+        if let selection, cards.contains(where: { $0.id == selection }) { return selection }
+        return cards.first?.id
+    }
+
+    /// Whether the cards on show answer what the search field asks for. While somebody types,
+    /// the field is ahead of them for a moment.
+    var isSettled: Bool {
+        !section.showsClipboardCards || currentPage.question == question(for: listScope)
+    }
+
+    /// Brings the cards up to date with the search field at once, and reports whether they
+    /// are. Return can be pressed faster than a search is answered, and means the card that
+    /// was searched for, not the one that happens to be on show.
+    func settle() async -> Bool {
+        for _ in 0..<2 where !isSettled {
+            searchTask?.cancel()
+            await reload(listScope)
+        }
+        return isSettled
     }
 
     var hasPasteTarget: Bool { pasteTarget != nil }
@@ -399,6 +456,18 @@ final class PanelViewModel: ObservableObject {
     var welcomeRadialTrigger: RadialTrigger? { settings.settings.radialEnabled ? settings.settings.radialTrigger : nil }
     var welcomeHoverIsOn: Bool { settings.settings.hoverReveal.isEnabled }
 
+    /// Searches the whole history, whatever was on show.
+    func showSearch(_ text: String) {
+        requestLeavingEditor { [weak self] in
+            guard let self else { return }
+            self.performSetSection(.all)
+            self.performSetSourceApp(nil)
+            self.performSetSource(nil)
+            self.closePreview()
+            self.queryText = text
+        }
+    }
+
     func goHome() {
         requestLeavingEditor { [weak self] in
             guard let self else { return }
@@ -417,7 +486,7 @@ final class PanelViewModel: ObservableObject {
             self.closePreview(); self.notes.closePreview()
             if self.section == .passwords { self.passwords.beginCreate() }
             else {
-                self.newItemDraft = NewItemDraft()
+                self.newItemDraft = NewItemDraft(folder: self.selectedFolder)
             }
         }
     }
@@ -446,6 +515,7 @@ final class PanelViewModel: ObservableObject {
             // next read is refused and the block returns.
             Task { [service] in await service.clearAccessBlock() }
         }
+        Task { await reloadFolders() }
         if section == .notes {
             Task { await notes.activate() }
         } else if section.showsClipboardCards {
@@ -519,6 +589,7 @@ final class PanelViewModel: ObservableObject {
         passwords.setVisible(isOpen && section == .passwords)
         if section == .passwords { Task { await passwords.activate() } }
         selection = nil
+        marks.clear()
         expandedItemID = nil
         clearSearchText()
         notes.setVisible(isOpen && section == .notes)
@@ -540,9 +611,22 @@ final class PanelViewModel: ObservableObject {
     private func performSetSource(_ source: PanelSource?) {
         guard self.source != source else { return }
         self.source = source
+        selectedFolderID = nil
+        marks.clear()
         closePreview(); notes.closePreview(); passwords.lock()
         expandedItemID = nil
         Task { await reload(listScope) }
+    }
+
+    /// Shows one folder of the collection, or all of it.
+    func setFolder(_ folderID: ClipFolderID?) {
+        requestLeavingEditor { [weak self] in
+            guard let self, self.source == .collection, self.selectedFolderID != folderID else { return }
+            self.selectedFolderID = folderID
+            self.marks.clear()
+            self.closePreview()
+            Task { await self.reload(self.listScope) }
+        }
     }
 
     func setSourceApp(_ identifier: String?) {
@@ -621,7 +705,10 @@ final class PanelViewModel: ObservableObject {
 
     // MARK: - Selection and expansion
 
+    /// Selects a card that is on show. One that is only being previewed, because it has left
+    /// the list since, must not become an invisible target of the next key press.
     func selectForPaste(_ itemID: ClipboardItemID) {
+        guard visibleCards.contains(where: { $0.id == itemID }) else { return }
         selection = itemID
     }
 
@@ -629,9 +716,10 @@ final class PanelViewModel: ObservableObject {
     /// previewed instead.
     func moveSelection(_ direction: GridDirection) {
         let cards = visibleCards
-        let current = selection.flatMap { selected in cards.firstIndex { $0.id == selected } }
+        let shown = preview?.itemID ?? selection
+        let current = shown.flatMap { shown in cards.firstIndex { $0.id == shown } }
         guard let index = direction.destination(from: current, count: cards.count, columns: gridColumns),
-              cards[index].id != selection else { return }
+              cards[index].id != shown else { return }
         let itemID = cards[index].id
         selection = itemID
         scrollRequest = ScrollRequest(itemID: itemID)
@@ -768,7 +856,11 @@ final class PanelViewModel: ObservableObject {
             let known = Set(current.items.map(\.id))
             merged = current.items + result.items.filter { !known.contains($0.id) }
         }
-        if reset, scope == listScope, current.question != question { listToken += 1 }
+        if reset, scope == listScope, current.question != question {
+            listToken += 1
+            // Another search is about its best match, not about what was selected before it.
+            if isOpen, let previous = current.question, previous.searchText != question.searchText { selection = nil }
+        }
         if !current.hasLoaded || current.isLoading || current.isLoadingMore || current.error != nil
             || current.question != question || current.totalCount != result.totalCount || current.items != merged {
             let change = { [self] in
@@ -791,6 +883,7 @@ final class PanelViewModel: ObservableObject {
             }
         }
         reconcileSelection(scope: scope, items: merged)
+        if scope == listScope, !marks.isEmpty { marks.keep(only: Set(merged.map(\.id))) }
         if let expanded = expandedItemID, !merged.contains(where: { $0.id == expanded }) {
             expandedItemID = nil
         }
@@ -827,7 +920,7 @@ final class PanelViewModel: ObservableObject {
     /// What the grid of a scope currently asks for, whatever page of it.
     private func question(for scope: HistoryScope) -> HistoryQuery? {
         PanelSelection(section: section, source: PanelSource(scope: scope))
-            .query(text: queryText, sourceAppBundleIdentifier: sourceAppBundleIdentifier)
+            .query(text: queryText, sourceAppBundleIdentifier: sourceAppBundleIdentifier, folderID: selectedFolderID)
     }
 
     private func clearSearchText() {
@@ -883,66 +976,74 @@ final class PanelViewModel: ObservableObject {
         preview?.detail = detail
     }
 
-    /// Deletes a card. It can be brought back for a moment, from the footer or with ⌘Z.
-    func delete(_ itemID: ClipboardItemID) async {
+    func delete(_ itemID: ClipboardItemID) async { await delete([itemID]) }
+
+    /// Deletes cards. They can be brought back for a moment, from the footer or with ⌘Z, and
+    /// after that from Recently Deleted for as long as the user chose to keep them.
+    func delete(_ itemIDs: [ClipboardItemID]) async {
         do {
             await finishPendingDeletion()
-            let deleted = try await store.deleteKeepingUndo(itemID)
-            if preview?.itemID == itemID { closePreview() }
-            selectNeighbour(of: itemID)
+            let deleted = try await store.moveToTrash(itemIDs)
+            if let preview, itemIDs.contains(preview.itemID) { closePreview() }
+            selectNeighbour(of: itemIDs)
+            marks.clear()
+            pasteQueue.forget(itemIDs)
             await reloadAll()
             // The card is still folding away, and undoing brings it back, so its picture is
             // only let go once the deletion is final.
-            guard let deleted else {
-                previews.invalidate(itemID)
+            guard !deleted.isEmpty else {
+                itemIDs.forEach(previews.invalidate)
                 return
             }
-            pendingDeletion = deleted
+            pendingDeletions = deleted
             deletionTask = Task { [weak self] in
                 try? await Task.sleep(for: Self.undoWindow)
                 guard !Task.isCancelled else { return }
                 await self?.finishPendingDeletion()
             }
-            showStatus("Deleted", offersUndo: true, duration: Self.undoWindow)
+            showStatus(deleted.count == 1 ? "Deleted" : "Deleted \(deleted.count) cards", offersUndo: true, duration: Self.undoWindow)
         } catch {
             report(error: error)
         }
     }
 
     /// The card that takes the deleted one's place, so several can be removed in a row.
-    private func selectNeighbour(of itemID: ClipboardItemID) {
-        guard selection == itemID else { return }
+    private func selectNeighbour(of itemIDs: [ClipboardItemID]) {
+        guard let selected = selection, itemIDs.contains(selected) else { return }
         let cards = visibleCards
-        guard let index = cards.firstIndex(where: { $0.id == itemID }) else { selection = nil; return }
-        selection = index + 1 < cards.count ? cards[index + 1].id : (index > 0 ? cards[index - 1].id : nil)
+        guard let index = cards.firstIndex(where: { $0.id == selected }) else { selection = nil; return }
+        let stays = { (card: ClipboardItemSummary) in !itemIDs.contains(card.id) }
+        selection = (cards[index...].first(where: stays) ?? cards[..<index].last(where: stays))?.id
     }
 
     func undoDeletion() async {
-        guard let deleted = pendingDeletion else { return }
-        pendingDeletion = nil
+        guard !pendingDeletions.isEmpty else { return }
+        let ids = pendingDeletions.map(\.id)
+        pendingDeletions = []
         deletionTask?.cancel()
         do {
-            try await store.restore(deleted)
+            let restored = try await store.restoreFromTrash(ids)
             await reloadAll()
-            if visibleCards.contains(where: { $0.id == deleted.itemID }) {
-                selection = deleted.itemID
-                scrollRequest = ScrollRequest(itemID: deleted.itemID)
+            if let first = restored.first, visibleCards.contains(where: { $0.id == first }) {
+                selection = first
+                scrollRequest = ScrollRequest(itemID: first)
             }
-            showStatus("Restored")
+            showStatus(restored.count > 1 ? "Restored \(restored.count) cards" : "Restored")
         } catch {
-            await store.finishDeletion(deleted)
             report(error: error)
         }
     }
 
-    /// Makes the last deletion final, which also happens when Kopi quits.
+    /// Ends the chance to undo the last deletion, which also happens when Kopi quits. Whether
+    /// the cards stay among the recently deleted ones is up to the user's settings.
     func finishPendingDeletion() async {
-        guard let deleted = pendingDeletion else { return }
-        pendingDeletion = nil
+        guard !pendingDeletions.isEmpty else { return }
+        let ids = pendingDeletions.map(\.id)
+        pendingDeletions = []
         deletionTask?.cancel()
         if statusMessage?.offersUndo == true { statusMessage = nil }
-        previews.invalidate(deleted.itemID)
-        await store.finishDeletion(deleted)
+        ids.forEach(previews.invalidate)
+        if settings.settings.deletedCardRetention == .none { try? await store.removeFromTrash(ids) }
     }
 
     // MARK: - Copying variations and opening
@@ -951,7 +1052,7 @@ final class PanelViewModel: ObservableObject {
     func copyPlainText(_ itemID: ClipboardItemID, transform: TextTransform? = nil) async {
         do {
             _ = try await service.copyPlainTextToPasteboard(of: itemID, transform: transform)
-            selection = itemID
+            selectForPaste(itemID)
             markCopied(itemID)
             showStatus(transform.map { "Copied: \($0.displayName)" } ?? "Copied as plain text")
         } catch {
@@ -993,9 +1094,9 @@ final class PanelViewModel: ObservableObject {
         switch detail.summary.kind {
         case .link:
             // Only web and mail addresses: a copied link must not be able to launch
-            // anything else.
-            let scheme = detail.summary.primaryURL?.scheme?.lowercased() ?? ""
-            return ["http", "https", "mailto"].contains(scheme) ? [detail.summary.primaryURL].compactMap { $0 } : []
+            // anything else. Links saved by earlier versions may lack the scheme.
+            guard let stored = detail.summary.primaryURL, let url = LinkInput.normalizedURL(from: stored.absoluteString) else { return [] }
+            return ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") ? [url] : []
         case .files:
             return detail.fileReferences.filter(\.isOriginalAvailable).map(\.url)
         case .text, .richText, .image:
@@ -1012,7 +1113,12 @@ final class PanelViewModel: ObservableObject {
 
     func selectNewItemMode(_ mode: NewItemDraft.Mode) {
         guard let draft = newItemDraft, !isSavingDraft, draft.mode != mode else { return }
-        if draft.hasContent { pendingNewItemMode = mode }
+        // Text and Markdown are written the same way, so what was typed can stay.
+        if [draft.mode, mode].allSatisfy({ $0 == .text || $0 == .markdown }), draft.attachment == nil, !draft.richText.hasFormatting {
+            newItemDraft?.mode = mode
+            newItemDraft?.richText = RichTextDocument(plainText: draft.text)
+        }
+        else if draft.hasContent { pendingNewItemMode = mode }
         else { applyNewItemMode(mode) }
     }
 
@@ -1034,7 +1140,7 @@ final class PanelViewModel: ObservableObject {
 
     func updateNewItemText(_ text: String) {
         guard let draft = newItemDraft, !isSavingDraft, draft.attachment == nil,
-              draft.mode == .text || draft.mode == .link else { return }
+              draft.mode == .text || draft.mode == .link || draft.mode == .markdown else { return }
         newItemDraft?.text = text
         newItemDraft?.richText = RichTextDocument(plainText: text)
         newItemDraft?.error = nil
@@ -1143,7 +1249,7 @@ final class PanelViewModel: ObservableObject {
             }
         } catch {
             guard newItemDraft?.id == draft.id else { return }
-            newItemDraft?.error = error.localizedDescription
+            newItemDraft?.error = userFacingDescription(error)
         }
         newItemDraft?.isLoading = false
     }
@@ -1171,6 +1277,13 @@ final class PanelViewModel: ObservableObject {
                     PasteboardFlavour(type: ClipboardRepresentationKind.link.pasteboardType, string: url.absoluteString),
                     PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: url.absoluteString)
                 ])])
+            } else if draft.mode == .markdown, let document = RichTextCoding.document(fromHTML: MarkdownDocument.html(from: draft.text)) {
+                // The plain text stays the Markdown that was written.
+                snapshot = PasteboardSnapshot(changeCount: 0, items: [PasteboardItemSnapshot(flavours: [
+                    PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: draft.text),
+                    PasteboardFlavour(type: ClipboardRepresentationKind.html.pasteboardType, string: document.html()),
+                    PasteboardFlavour(type: ClipboardRepresentationKind.rtf.pasteboardType, data: document.rtf())
+                ])])
             } else if draft.richText.hasFormatting {
                 let document = RichTextCoding.completed(draft.richText)
                 snapshot = PasteboardSnapshot(changeCount: 0, items: [PasteboardItemSnapshot(flavours: [
@@ -1181,11 +1294,13 @@ final class PanelViewModel: ObservableObject {
             } else {
                 snapshot = NewItemImport.text(draft.text, detectsLinks: false)
             }
-            _ = try await service.capture(snapshot, into: .collection, label: draft.label)
+            let saved = try await service.capture(snapshot, into: .collection, label: draft.label)
+            if let folder = draft.folder { try await store.setFolder(folder.id, for: [saved.itemID]) }
             newItemDraft = nil
             performSetSection(.all)
             performSetSource(.collection)
             performSetSourceApp(nil)
+            selectedFolderID = draft.folder?.id
             clearSearchText()
             await reload(.collection)
             showStatus("Added to Collection")
@@ -1220,6 +1335,7 @@ final class PanelViewModel: ObservableObject {
         clearSearchText()
         do {
             let result = try await service.captureClipboard(into: .collection)
+            if let selectedFolderID { try await store.setFolder(selectedFolderID, for: [result.itemID]) }
             await reload(.collection)
             showStatus(Self.collectionStatus(created: result.didCreateItem ? 1 : 0, collapsed: result.didCreateItem ? 0 : 1))
         } catch {
@@ -1230,13 +1346,13 @@ final class PanelViewModel: ObservableObject {
 
     /// A drop on the collection: a card dragged from another chip, or content dropped
     /// from another application or Finder. Both end up on the shelf through the core.
-    func collectDropped(_ providers: [NSItemProvider]) {
+    func collectDropped(_ providers: [NSItemProvider], into folderID: ClipFolderID? = nil) {
         Task { [weak self] in
-            await self?.performCollectionDrop(providers)
+            await self?.performCollectionDrop(providers, into: folderID ?? self?.selectedFolderID)
         }
     }
 
-    private func performCollectionDrop(_ providers: [NSItemProvider]) async {
+    private func performCollectionDrop(_ providers: [NSItemProvider], into folderID: ClipFolderID?) async {
         var cardIDs: [ClipboardItemID] = []
         var content: [NSItemProvider] = []
         for provider in providers {
@@ -1251,8 +1367,11 @@ final class PanelViewModel: ObservableObject {
         var created = 0
         var collapsed = 0
         do {
+            var collected: [ClipboardItemID] = []
             for itemID in cardIDs {
-                if try await store.addToCollection(itemID).didCreateItem {
+                let result = try await store.addToCollection(itemID)
+                collected.append(result.itemID)
+                if result.didCreateItem {
                     created += 1
                 } else {
                     collapsed += 1
@@ -1261,13 +1380,16 @@ final class PanelViewModel: ObservableObject {
             if !content.isEmpty {
                 let snapshot = await DroppedContent.snapshot(from: content)
                 if !snapshot.isEmpty {
-                    if try await service.capture(snapshot, into: .collection).didCreateItem {
+                    let result = try await service.capture(snapshot, into: .collection)
+                    collected.append(result.itemID)
+                    if result.didCreateItem {
                         created += 1
                     } else {
                         collapsed += 1
                     }
                 }
             }
+            if let folderID { try await store.setFolder(folderID, for: collected) }
         } catch {
             await reload(listScope)
             report(error: error)
@@ -1444,6 +1566,11 @@ final class PanelViewModel: ObservableObject {
     private func closeOverlays() {
         previewRequestID = UUID()
         preview = nil
+        marks.clear()
+        folderDraft = nil
+        templateDraft = nil
+        comparison = nil
+        showsRecentlyDeleted = false
         closeEditor()
         presentation = .grid
     }

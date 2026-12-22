@@ -14,17 +14,22 @@ func userFacingDescription(_ error: any Error) -> String {
         case .pinningFailed(_, let reason): return "The card could not be pinned: \(reason)"
         case .stateChanged: return "The card changed while it was being saved. Try again."
         case .assetNotFound: return "The stored content of that card is missing."
+        case .emptyFolderName: return "Give the folder a name."
+        case .folderExists(let name): return "There is a folder called “\(name)” already."
         }
     case let error as ClipboardServiceError:
         switch error {
         case .nothingToWrite: return "That card has no content Kopi can copy."
         case .clipboardChanged: return "The clipboard changed while Kopi was reading it. Try again."
+        case .confidentialContent: return "That copy is marked as confidential, so Kopi does not save it. You can change this in Settings → Privacy."
         case .originalMissing: return "The original file was moved or deleted. Pin file cards to keep a copy."
         }
     case let error as TextTransformError:
         switch error {
         case .notJSON: return "That card does not contain valid JSON."
         case .notURLEncoded: return "That card is not URL-encoded text."
+        case .notBase64: return "That card does not contain Base64 text."
+        case .notTable: return "That card does not contain a table."
         }
     case let error as AssetStoreError:
         switch error {

@@ -54,6 +54,12 @@ enum KopiTheme {
         dark: NSColor(white: 1, alpha: 0.045)
     )
     static let accentWash = accent.opacity(0.10)
+    /// Times, hints and other small print. The system's secondary colour is too faint for text
+    /// this small, above all on white.
+    static let secondaryText = Color.kopiDynamic(
+        light: NSColor(srgbRed: 0.30, green: 0.33, blue: 0.37, alpha: 1),
+        dark: NSColor(srgbRed: 0.72, green: 0.75, blue: 0.79, alpha: 1)
+    )
     static let onAccent = Color.kopiDynamic(
         light: .white,
         dark: NSColor(srgbRed: 0.055, green: 0.12, blue: 0.12, alpha: 1)
@@ -98,8 +104,13 @@ enum KopiTheme {
     /// Border of a card: the accent when selected, one step stronger under the pointer.
     static func cardBorder(isSelected: Bool, isHovering: Bool = false, contrast: ColorSchemeContrast) -> Color {
         if isSelected { return accent }
-        return isHovering ? hoverBorder(contrast: contrast) : border(contrast: contrast)
+        if isHovering { return hoverBorder(contrast: contrast) }
+        return contrast == .increased ? border(contrast: contrast) : cardEdge
     }
+
+    /// Edge of a card at rest. A white card on a nearly white panel needs a clearer one than a
+    /// dark card does.
+    private static let cardEdge = Color.kopiDynamic(light: NSColor(white: 0, alpha: 0.17), dark: NSColor(white: 1, alpha: 0.10))
 
     /// Fill of a loading skeleton block.
     static func skeletonSurface(contrast: ColorSchemeContrast) -> Color {
@@ -178,6 +189,22 @@ enum KopiTheme {
         static let panelRadius: CGFloat = 22
         static let panelY: CGFloat = 10
         static let panelColor = Color.black.opacity(0.38)
+    }
+}
+
+extension ClipFolder.Tint {
+    var color: Color {
+        switch self {
+        case .teal: KopiTheme.accent
+        case .blue: .kopiDynamic(light: NSColor(srgbRed: 0.13, green: 0.37, blue: 0.80, alpha: 1), dark: NSColor(srgbRed: 0.47, green: 0.67, blue: 1, alpha: 1))
+        case .purple: .kopiDynamic(light: NSColor(srgbRed: 0.46, green: 0.25, blue: 0.72, alpha: 1), dark: NSColor(srgbRed: 0.76, green: 0.60, blue: 1, alpha: 1))
+        case .pink: .kopiDynamic(light: NSColor(srgbRed: 0.75, green: 0.17, blue: 0.46, alpha: 1), dark: NSColor(srgbRed: 1, green: 0.56, blue: 0.77, alpha: 1))
+        case .red: .kopiDynamic(light: NSColor(srgbRed: 0.74, green: 0.16, blue: 0.16, alpha: 1), dark: NSColor(srgbRed: 1, green: 0.50, blue: 0.47, alpha: 1))
+        case .orange: .kopiDynamic(light: NSColor(srgbRed: 0.72, green: 0.34, blue: 0.03, alpha: 1), dark: NSColor(srgbRed: 1, green: 0.66, blue: 0.36, alpha: 1))
+        case .yellow: .kopiDynamic(light: NSColor(srgbRed: 0.54, green: 0.42, blue: 0, alpha: 1), dark: NSColor(srgbRed: 0.98, green: 0.83, blue: 0.36, alpha: 1))
+        case .green: .kopiDynamic(light: NSColor(srgbRed: 0.13, green: 0.47, blue: 0.20, alpha: 1), dark: NSColor(srgbRed: 0.50, green: 0.85, blue: 0.52, alpha: 1))
+        case .gray: KopiTheme.secondaryText
+        }
     }
 }
 

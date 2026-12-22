@@ -8,6 +8,36 @@ public enum ClipboardServiceError: Error, Sendable, Equatable {
     case originalMissing(ClipboardItemID)
     /// The clipboard kept changing while it was being read, so nothing was stored.
     case clipboardChanged
+    /// The application that made the copy marked it as confidential or temporary.
+    case confidentialContent
+}
+
+/// What putting a stored card on the pasteboard came to.
+public struct CardCopy: Sendable, Hashable {
+    public let state: OwnCopyState
+    /// Files that are on the pasteboard now; zero for every other kind of card.
+    public let copiedFileCount: Int
+    /// Files of the card that are gone, and of which Kopi holds no copy.
+    public let missingFileNames: [String]
+    /// Cards that were copied together.
+    public let cardCount: Int
+
+    public init(state: OwnCopyState, copiedFileCount: Int = 0, missingFileNames: [String] = [], cardCount: Int = 1) {
+        self.state = state
+        self.copiedFileCount = copiedFileCount
+        self.missingFileNames = missingFileNames
+        self.cardCount = cardCount
+    }
+
+    public var isComplete: Bool { missingFileNames.isEmpty }
+
+    /// Says what was copied, and names what could not be.
+    public var message: String {
+        guard let first = missingFileNames.first else { return cardCount > 1 ? "Copied \(cardCount) cards together" : "Copied to clipboard" }
+        let total = copiedFileCount + missingFileNames.count
+        let missing = missingFileNames.count == 1 ? "“\(first)” was" : "\(missingFileNames.count) were"
+        return "Copied \(copiedFileCount) of \(total) files. \(missing) moved or deleted"
+    }
 }
 
 /// Observes the pasteboard, prepares captures and stores them.
@@ -329,7 +359,63 @@ public actor ClipboardService {
     /// and is captured as usual.
     @discardableResult
     public func copyToPasteboard(_ itemID: ClipboardItemID) async throws -> OwnCopyState {
-        try await write(try await writeRequest(for: itemID), itemID: itemID)
+        try await copyCard(itemID).state
+    }
+
+    /// Puts a stored card on the pasteboard and reports what of it could be copied, so a
+    /// file that is gone is never passed over in silence.
+    @discardableResult
+    public func copyCard(_ itemID: ClipboardItemID) async throws -> CardCopy {
+        let content = try await writableContent(of: itemID)
+        let state = try await write(content.request, itemID: itemID)
+        return CardCopy(state: state, copiedFileCount: content.fileCount, missingFileNames: content.missing)
+    }
+
+    /// Puts several cards on the pasteboard as one copy, in the order given.
+    ///
+    /// Cards that all have text become one text, a line break between them. Files and pictures
+    /// stay what they are, each as an item of its own.
+    @discardableResult
+    public func copyCards(_ itemIDs: [ClipboardItemID], separator: String = "\n") async throws -> CardCopy {
+        guard let first = itemIDs.first else { throw ClipboardServiceError.nothingToWrite(ClipboardItemID()) }
+        guard itemIDs.count > 1 else { return try await copyCard(first) }
+        if let text = try await combinedText(of: itemIDs, separator: separator) {
+            return CardCopy(state: try await write(Self.plainTextRequest(text)), cardCount: itemIDs.count)
+        }
+        var items: [PasteboardItemSnapshot] = []
+        var missing: [String] = []
+        var fileCount = 0
+        for itemID in itemIDs {
+            do {
+                let content = try await writableContent(of: itemID)
+                items += content.request.items
+                missing += content.missing
+                fileCount += content.fileCount
+            } catch ClipboardServiceError.originalMissing {
+                missing += try await store.summary(for: itemID)?.fileNames ?? []
+            }
+        }
+        guard !items.isEmpty else { throw ClipboardServiceError.originalMissing(first) }
+        return CardCopy(state: try await write(PasteboardWriteRequest(items: items)), copiedFileCount: fileCount,
+                        missingFileNames: missing, cardCount: itemIDs.count)
+    }
+
+    /// The texts of cards that are nothing but text, joined, or `nil` when one is not.
+    public func combinedText(of itemIDs: [ClipboardItemID], separator: String = "\n") async throws -> String? {
+        var texts: [String] = []
+        for itemID in itemIDs {
+            guard let detail = try await store.detail(for: itemID) else { throw HistoryStoreError.itemNotFound(itemID) }
+            guard detail.summary.kind != .files, let text = detail.pasteableText else { return nil }
+            texts.append(text)
+        }
+        return texts.joined(separator: separator)
+    }
+
+    /// The text on the pasteboard now, for a template that asks for it. A confidential copy
+    /// is not handed out.
+    public func currentText() async -> String? {
+        guard let snapshot = try? await readSnapshotForUser() else { return nil }
+        return CaptureProcessor.plainText(in: snapshot) ?? CaptureProcessor.urlString(in: snapshot)
     }
 
     /// Puts only the text of a stored card on the pasteboard, without its formatting.
@@ -388,6 +474,12 @@ public actor ClipboardService {
         ownCopy = OwnCopyState(itemID: ClipboardItemID(), changeCount: pasteboard.clear())
     }
 
+    /// Copies picture data without capturing our own write as a new card.
+    @discardableResult
+    public func copyImageToPasteboard(_ data: Data, kind: ClipboardRepresentationKind) async throws -> OwnCopyState {
+        try await write(PasteboardWriteRequest(flavours: [PasteboardFlavour(type: kind.pasteboardType, data: data)]))
+    }
+
     /// Copies formatted external content without capturing our own write as a new card.
     @discardableResult
     public func copyRichTextToPasteboard(_ document: RichTextDocument) async throws -> OwnCopyState {
@@ -416,6 +508,12 @@ public actor ClipboardService {
 
     /// The flavours a card is placed on the pasteboard as, without writing them.
     public func writeRequest(for itemID: ClipboardItemID) async throws -> PasteboardWriteRequest {
+        try await writableContent(of: itemID).request
+    }
+
+    private func writableContent(
+        of itemID: ClipboardItemID
+    ) async throws -> (request: PasteboardWriteRequest, fileCount: Int, missing: [String]) {
         guard let detail = try await store.detail(for: itemID) else {
             throw HistoryStoreError.itemNotFound(itemID)
         }
@@ -423,14 +521,18 @@ public actor ClipboardService {
         case .files:
             guard !detail.fileReferences.isEmpty else { throw ClipboardServiceError.nothingToWrite(itemID) }
             var items: [PasteboardItemSnapshot] = []
+            var missing: [String] = []
             for reference in detail.fileReferences {
-                guard let url = try await availableURL(of: reference) else { continue }
+                guard let url = try await availableURL(of: reference) else {
+                    missing.append(reference.displayName)
+                    continue
+                }
                 items.append(PasteboardItemSnapshot(flavours: [
                     PasteboardFlavour(type: ClipboardRepresentationKind.fileURL.pasteboardType, string: url.absoluteString)
                 ]))
             }
             guard !items.isEmpty else { throw ClipboardServiceError.originalMissing(itemID) }
-            return PasteboardWriteRequest(items: items)
+            return (PasteboardWriteRequest(items: items), items.count, missing)
         case .text, .richText, .link, .image:
             var flavours: [PasteboardFlavour] = []
             for representation in detail.representations {
@@ -438,7 +540,7 @@ public actor ClipboardService {
                 flavours.append(PasteboardFlavour(type: representation.kind.pasteboardType, data: data))
             }
             guard !flavours.isEmpty else { throw ClipboardServiceError.nothingToWrite(itemID) }
-            return PasteboardWriteRequest(flavours: flavours)
+            return (PasteboardWriteRequest(flavours: flavours), 0, [])
         }
     }
 
@@ -518,13 +620,24 @@ public actor ClipboardService {
     }
 
     /// Reads a user-requested draft without storing it or changing capture bookkeeping.
+    ///
+    /// A copy marked as confidential is refused here too: asking for the clipboard is no
+    /// reason to keep a password for good, unless the user allowed such copies.
     public func readSnapshotForUser() async throws -> PasteboardSnapshot {
         do {
-            return try pasteboard.readSnapshot()
+            try refuseConfidentialContent()
+            let snapshot = try pasteboard.readSnapshot()
+            // Newer content that arrived in between has to pass the same check.
+            try refuseConfidentialContent()
+            return snapshot
         } catch PasteboardAccessError.accessDenied {
             _ = await blockAccess()
             throw PasteboardAccessError.accessDenied
         }
+    }
+
+    private func refuseConfidentialContent() throws {
+        if skipsConfidentialCopies, pasteboard.isConfidential { throw ClipboardServiceError.confidentialContent }
     }
 
     // MARK: - Diagnostics
@@ -547,6 +660,7 @@ public actor ClipboardService {
             case .nothingToWrite: return "the card has no content to write"
             case .originalMissing: return "the original files are no longer available"
             case .clipboardChanged: return "the clipboard changed while it was being read"
+            case .confidentialContent: return "the copy is marked as confidential"
             }
         default:
             return error.localizedDescription

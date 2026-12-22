@@ -13,6 +13,7 @@ struct NewItemComposerView: View {
     var body: some View {
         Group {
             GeometryReader { proxy in
+                let height = min(470, max(300, proxy.size.height - 24))
                 ZStack {
                     OverlayBackdrop { model.cancelNewItem() }
                     OverlaySurface {
@@ -26,18 +27,17 @@ struct NewItemComposerView: View {
                                     .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("Add Item").font(.system(size: 15, weight: .semibold))
-                                    Text("One item at a time. Choose its type below.")
-                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    Text("Will save to \(destination)")
+                                        .font(.system(size: 11)).foregroundStyle(KopiTheme.secondaryText)
                                 }
+                                Spacer(minLength: 8)
+                                if draft.isLoading || draft.isSaving { ProgressView().controlSize(.small) }
                             }
-                            Picker("Item type", selection: Binding(get: { model.newItemDraft?.mode ?? .text }, set: { model.selectNewItemMode($0) })) {
-                                ForEach(NewItemDraft.Mode.allCases) { mode in
-                                    Label(mode.title, systemImage: mode.symbol).tag(mode)
-                                }
+                            KopiSegments(options: NewItemDraft.Mode.allCases, selection: draft.mode, title: \.title, symbol: \.symbol) {
+                                model.selectNewItemMode($0)
                             }
-                            .pickerStyle(.segmented)
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 12) {
+                            .accessibilityLabel("Item type")
+                                VStack(alignment: .leading, spacing: 10) {
                                     TextField("Optional label", text: Binding(get: { model.newItemDraft?.label ?? "" }, set: { model.updateNewItemLabel($0) }))
                                         .textFieldStyle(.plain).font(.system(size: 12))
                                         .focused($focusedField, equals: .label)
@@ -45,25 +45,17 @@ struct NewItemComposerView: View {
                                         .kopiInputSurface(isFocused: focusedField == .label)
                                         .accessibilityLabel("Item label")
                                     fields(draft)
-                                }.padding(1)
-                            }
-                            .frame(height: min(184, max(96, proxy.size.height - 210)))
-                            HStack {
+                                }
+                                .frame(maxHeight: .infinity, alignment: .top)
+                            HStack(spacing: 8) {
                                 Button { Task { await model.pasteIntoNewItem() } } label: { Label("Paste from Clipboard", systemImage: "doc.on.clipboard") }
                                     .buttonStyle(KopiActionButtonStyle())
                                     .disabled(draft.hasContent)
                                     .kopiTooltip("Paste one item and detect its type")
+                                if let error = draft.error {
+                                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(3)
+                                }
                                 Spacer(minLength: 4)
-                                if draft.isLoading { ProgressView().controlSize(.small) }
-                                Text("Saved in Collection").foregroundStyle(.tertiary)
-                            }.font(.system(size: 11))
-                            if let error = draft.error {
-                                Text(error).font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                            }
-                            Divider()
-                            HStack {
-                                if draft.isSaving { ProgressView().controlSize(.small) }
-                                Spacer()
                                 Button("Cancel") { model.cancelNewItem() }
                                     .buttonStyle(KopiActionButtonStyle())
                                 Button("Save") { Task { await model.saveNewItem() } }
@@ -74,7 +66,7 @@ struct NewItemComposerView: View {
                         }
                         .disabled(draft.isLoading || draft.isSaving)
                     }
-                    .frame(width: min(560, max(260, proxy.size.width - 48)))
+                    .frame(width: min(680, max(260, proxy.size.width - 48)), height: height)
                     .overlay {
                         if isTargeted.value {
                             RoundedRectangle(cornerRadius: KopiTheme.overlayCornerRadius)
@@ -87,7 +79,7 @@ struct NewItemComposerView: View {
                         model.dropIntoNewItem(providers)
                         return true
                     }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }.frame(width: proxy.size.width, height: proxy.size.height)
             }
             .alert("Switch item type?", isPresented: Binding(
                 get: { model.pendingNewItemMode != nil },
@@ -100,6 +92,8 @@ struct NewItemComposerView: View {
             }
         }
     }
+
+    private var destination: String { draft.folder.map { "Collection › \($0.name)" } ?? "Collection" }
 
     @ViewBuilder private func fields(_ draft: NewItemDraft) -> some View {
         if let attachment = draft.attachment {
@@ -121,12 +115,14 @@ struct NewItemComposerView: View {
         } else {
             switch draft.mode {
             case .text:
-                RichTextEditorView(document: Binding(
+                RichTextField(document: Binding(
                     get: { model.newItemDraft?.richText ?? RichTextDocument(plainText: "") },
                     set: { model.updateNewItemRichText($0) }
                 ))
-                .frame(height: 150)
-                .kopiInputSurface()
+                .frame(maxHeight: .infinity)
+            case .markdown:
+                MarkdownEditorView(text: textBinding)
+                    .frame(maxHeight: .infinity)
             case .link:
                 VStack(alignment: .leading, spacing: 8) {
                     TextField("https://example.com", text: textBinding)

@@ -9,8 +9,8 @@ public enum ImageTextRecognizer {
     /// macOS prepares the accurate model the first time an installed version of the app
     /// asks for it, which was measured at about 25 seconds; after that an image takes a
     /// fraction of a second. The fast level needs no preparation but misreads more.
-    public static func text(inImageAt url: URL, isAccurate: Bool = true) async throws -> String {
-        try await Task.detached(priority: .userInitiated) {
+    public static func text(inImageAt url: URL, isAccurate: Bool = true, priority: TaskPriority = .userInitiated) async throws -> String {
+        try await Task.detached(priority: priority) {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = isAccurate ? .accurate : .fast
             request.usesLanguageCorrection = true

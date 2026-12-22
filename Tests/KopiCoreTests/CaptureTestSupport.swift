@@ -25,6 +25,10 @@ final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
 
     var changeCount: Int { lock.withLock { generation } }
 
+    var isConfidential: Bool {
+        lock.withLock { storedItems.contains { $0.flavours.contains { ConfidentialPasteboardMarker.types.contains($0.type) } } }
+    }
+
     func readSnapshot() throws -> PasteboardSnapshot {
         try lock.withLock {
             reads += 1

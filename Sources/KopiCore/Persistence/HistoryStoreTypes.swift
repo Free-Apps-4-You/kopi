@@ -9,6 +9,8 @@ public enum HistoryStoreError: Error, Sendable, Equatable {
     case pinningFailed(ClipboardItemID, String)
     case stateChanged(ClipboardItemID)
     case assetNotFound(AssetID)
+    case emptyFolderName
+    case folderExists(String)
 }
 
 /// One page of results, as requested by the grid.
@@ -67,6 +69,8 @@ public struct HistoryQuery: Sendable, Hashable, Codable {
     public var page: HistoryPage
     /// Optional exact source-app filter, combined with search, kind, and scope.
     public var sourceAppBundleIdentifier: String?
+    /// Only cards of this folder of the collection.
+    public var folderID: ClipFolderID?
 
     public init(
         text: String = "",
@@ -75,7 +79,8 @@ public struct HistoryQuery: Sendable, Hashable, Codable {
         kinds: Set<ClipboardItemKind> = [],
         sort: HistorySort = .recentlyCopied,
         page: HistoryPage = HistoryPage(),
-        sourceAppBundleIdentifier: String? = nil
+        sourceAppBundleIdentifier: String? = nil,
+        folderID: ClipFolderID? = nil
     ) {
         self.text = text
         self.includesCollection = includesCollection
@@ -84,6 +89,7 @@ public struct HistoryQuery: Sendable, Hashable, Codable {
         self.sort = sort
         self.page = page
         self.sourceAppBundleIdentifier = sourceAppBundleIdentifier
+        self.folderID = folderID
     }
 
     /// Query for one of the All / Text / Links / Images / Files filters.
@@ -94,10 +100,11 @@ public struct HistoryQuery: Sendable, Hashable, Codable {
         filter: ClipboardFilter,
         sort: HistorySort = .recentlyCopied,
         page: HistoryPage = HistoryPage(),
-        sourceAppBundleIdentifier: String? = nil
+        sourceAppBundleIdentifier: String? = nil,
+        folderID: ClipFolderID? = nil
     ) {
         self.init(text: text, includesCollection: includesCollection, scope: scope, kinds: filter.kinds, sort: sort, page: page,
-                  sourceAppBundleIdentifier: sourceAppBundleIdentifier)
+                  sourceAppBundleIdentifier: sourceAppBundleIdentifier, folderID: folderID)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -109,6 +116,7 @@ public struct HistoryQuery: Sendable, Hashable, Codable {
         sort = try values.decode(HistorySort.self, forKey: .sort)
         page = try values.decode(HistoryPage.self, forKey: .page)
         sourceAppBundleIdentifier = try values.decodeIfPresent(String.self, forKey: .sourceAppBundleIdentifier)
+        folderID = try values.decodeIfPresent(ClipFolderID.self, forKey: .folderID)
     }
 
     public var searchText: String {
@@ -247,23 +255,34 @@ public struct HistoryStoreDiagnostics: Sendable, Hashable {
 public struct HistoryStatistics: Sendable, Hashable {
     public let itemCount: Int
     public let pinnedCount: Int
+    public let collectedCount: Int
+    /// Deleted cards that can still be brought back.
+    public let deletedCount: Int
     public let assetCount: Int
     public let assetByteCount: Int
+    /// Files and texts together, which is what a storage limit measures.
+    public let storedByteCount: Int
     public let sessionID: SessionID
     public let retention: HistoryRetention
 
     public init(
         itemCount: Int,
         pinnedCount: Int,
+        collectedCount: Int = 0,
+        deletedCount: Int = 0,
         assetCount: Int,
         assetByteCount: Int,
+        storedByteCount: Int = 0,
         sessionID: SessionID,
         retention: HistoryRetention
     ) {
         self.itemCount = itemCount
         self.pinnedCount = pinnedCount
+        self.collectedCount = collectedCount
+        self.deletedCount = deletedCount
         self.assetCount = assetCount
         self.assetByteCount = assetByteCount
+        self.storedByteCount = storedByteCount
         self.sessionID = sessionID
         self.retention = retention
     }

@@ -7,12 +7,13 @@ import KopiCore
 /// or changes the section, source, search, or selection behind the composer.
 struct NewItemDraft: Identifiable {
     enum Mode: String, CaseIterable, Identifiable {
-        case text, link, file, image
+        case text, markdown, link, file, image
         var id: String { rawValue }
         var title: String { rawValue.capitalized }
         var symbol: String {
             switch self {
             case .text: "text.alignleft"
+            case .markdown: "number"
             case .link: "link"
             case .file: "doc"
             case .image: "photo"
@@ -20,6 +21,8 @@ struct NewItemDraft: Identifiable {
         }
     }
     let id = UUID()
+    /// Folder of the collection that was on show when the draft was started.
+    var folder: ClipFolder?
     var mode: Mode = .text
     var text = ""
     var richText = RichTextDocument(plainText: "")

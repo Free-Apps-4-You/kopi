@@ -87,40 +87,40 @@ struct PanelRootView: View {
         VStack(spacing: 0) {
             header
             Divider().overlay(KopiTheme.border(contrast: contrast))
-            GeometryReader { proxy in
-                HStack(spacing: 10) {
-                    if model.section != .notes {
-                        Button { model.addItem() } label: { Image(systemName: "plus") }
-                            .buttonStyle(KopiIconButtonStyle()).accessibilityLabel("Add item").kopiTooltip("Add item")
-                    }
-                    Button { model.goHome() } label: { Image(systemName: "house.fill") }
-                        .buttonStyle(KopiIconButtonStyle()).accessibilityLabel("Home — All items").kopiTooltip("Home — All items")
-                    PanelSearchField(text: $model.queryText, prompt: searchPrompt, focusRequest: model.focusRequest)
-                        .frame(width: max(100, (model.section.showsClipboardCards ? proxy.size.width - 380 : min(500, proxy.size.width - 80)) * 2 / 3))
-                    if model.section.showsClipboardCards {
-                        SourceAppFilter(model: model)
-                    }
-                    Spacer(minLength: 10)
-                    if model.section.showsClipboardCards {
-                        SourceChips(selection: model.source) { source in
-                            model.toggleSource(source)
-                        } onDropContent: { providers in
-                            model.collectDropped(providers)
-                        }
-                        .fixedSize()
-                    }
+            HStack(spacing: 10) {
+                if model.section != .notes {
+                    Button { model.addItem() } label: { Image(systemName: "plus") }
+                        .buttonStyle(KopiIconButtonStyle()).accessibilityLabel("Add item").kopiTooltip("Add item")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Button { model.goHome() } label: { Image(systemName: "house.fill") }
+                    .buttonStyle(KopiIconButtonStyle()).accessibilityLabel("Home — All items").kopiTooltip("Home — All items")
+                // Takes all the room the others leave.
+                PanelSearchField(text: $model.queryText, prompt: searchPrompt, focusRequest: model.focusRequest, resultCount: resultCount)
+                    .frame(minWidth: 120, maxWidth: .infinity)
+                if model.section.showsClipboardCards {
+                    SourceAppFilter(model: model)
+                    SourceChips(selection: model.source) { source in
+                        model.toggleSource(source)
+                    } onDropContent: { providers in
+                        model.collectDropped(providers)
+                    }
+                    .fixedSize()
+                }
             }
             .frame(height: 28)
             .padding(.horizontal, KopiTheme.contentPadding)
             .padding(.vertical, 8)
             .background(KopiTheme.surfaceHighlight.opacity(0.35))
             VStack(spacing: 0) {
+            if model.isShowingCollection { FolderBar(model: model) }
             content
             Divider().overlay(KopiTheme.border(contrast: contrast))
-            PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState) {
-                Task { await model.undoDeletion() }
+            if model.marks.isEmpty {
+                PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState, queue: model.pasteQueue) {
+                    Task { await model.undoDeletion() }
+                }
+            } else {
+                MarkedCardsBar(model: model)
             }
             }
             .modifier(PanelFocusEffect(model: model, notes: model.notes, passwords: model.passwords))
@@ -141,6 +141,9 @@ struct PanelRootView: View {
                 model.setSection(section)
             }
             Spacer(minLength: 8)
+            Button { model.openRecentlyDeleted() } label: { Image(systemName: "trash") }
+                .buttonStyle(KopiIconButtonStyle())
+                .accessibilityLabel("Recently deleted cards").kopiTooltip("Recently Deleted")
             PanelSettingsControl(action: commands.openSettings)
             .frame(width: 28, height: 28)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(KopiTheme.controlSurface))
@@ -244,6 +247,22 @@ struct PanelRootView: View {
             if model.section == .notes {
                 NotesPanelOverlays(model: model.notes, commands: commands)
             }
+            if model.showsRecentlyDeleted {
+                RecentlyDeletedView(model: model.recentlyDeleted, retention: model.settings.settings.deletedCardRetention) { model.showsRecentlyDeleted = false }
+                    .transition(.kopiOverlay)
+            }
+            if let comparison = model.comparison {
+                ComparisonView(comparison: comparison) { model.comparison = nil }
+                    .transition(.kopiOverlay)
+            }
+            if let draft = model.templateDraft {
+                TemplateFillView(model: model, draft: draft)
+                    .transition(.kopiOverlay)
+            }
+            if let draft = model.folderDraft {
+                FolderEditorView(model: model, draft: draft)
+                    .transition(.kopiOverlay)
+            }
             if model.showsWelcome {
                 WelcomeView(hotkey: model.welcomeHotkey, radialTrigger: model.welcomeRadialTrigger,
                             hoverIsOn: model.welcomeHoverIsOn) { model.dismissWelcome() }
@@ -254,6 +273,16 @@ struct PanelRootView: View {
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.editor?.itemID)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.newItemDraft?.id)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsWelcome)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsRecentlyDeleted)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.comparison?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.templateDraft?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.folderDraft?.id)
+    }
+
+    /// Only while the cards on show are the answer to the search.
+    private var resultCount: Int? {
+        guard model.section.showsClipboardCards, model.isSettled, model.currentPage.hasLoaded else { return nil }
+        return model.currentPage.totalCount
     }
 
     /// A tab further to the right turns in from the right.
@@ -280,8 +309,12 @@ struct PanelRootView: View {
         if model.section == .notes {
             return .keys([KeyHint("↩", "Copy"), KeyHint("Space", "Preview"), KeyHint("← → ↑ ↓", "Select"), KeyHint("⌘O", "Open in Notes")])
         }
-        let shared = [KeyHint("↩", "Copy"), KeyHint("Space", "Preview"), KeyHint("← → ↑ ↓", "Select")]
-        let rest = [KeyHint("⇧⌘C", "Copy plain"), KeyHint("⌘E", "Edit"), KeyHint("⌘⌫", "Delete")]
+        // Without a card there is nothing most of the keys could do.
+        guard !model.visibleCards.isEmpty else {
+            return .keys(model.source == .collection ? [KeyHint("⌘V", "Collect the clipboard"), KeyHint("Esc", "Close")] : [KeyHint("Esc", "Close")])
+        }
+        let shared = [KeyHint("↩", model.pastesDirectly ? "Paste" : "Copy"), KeyHint("Space", "Preview"), KeyHint("← → ↑ ↓", "Select")]
+        let rest = [KeyHint("⇧⌘C", "Copy plain"), KeyHint("⌘E", "Edit"), KeyHint("⌘⌫", "Delete"), KeyHint("⌘L", "Queue")]
         if model.source == .collection { return .keys(shared + [KeyHint("⌘V", "Collect")] + rest) }
         return .keys(shared + [KeyHint("⌘P", model.source == .pinned ? "Unpin" : "Pin")] + rest)
     }
@@ -312,7 +345,8 @@ private struct PanelFocusEffect: ViewModifier {
     @ObservedObject var passwords: PasswordsViewModel
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var focused: Bool {
-        model.showsWelcome || model.preview != nil || model.editor != nil || model.newItemDraft != nil || notes.preview != nil || passwords.draft != nil
+        model.showsWelcome || model.preview != nil || model.editor != nil || model.newItemDraft != nil || notes.preview != nil
+            || passwords.draft != nil || model.hasSheet
     }
     /// A changing blur is computed anew for every frame, which the graphics chips of Intel
     /// Macs are not made for. There it is simply switched.

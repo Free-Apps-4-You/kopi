@@ -49,8 +49,58 @@ struct FocusedSurfacesTests {
         state.page = 1
         state.shownPage = 1
         await wait()
+        for source in RadialSource.allCases {
+            state.source = source
+            state.selected = source == .pinned ? 2 : nil
+            await wait(60)
+        }
         state.presented = false
         await wait(120)
+        window.orderOut(nil)
+    }
+
+    @Test("Everything that opens on top of the cards survives having the keyboard")
+    func sheets() async throws {
+        let fixture = try await AppFixture()
+        let store = fixture.capture.workspace.store, model = fixture.panel
+        var ids: [ClipboardItemID] = []
+        for index in 0..<4 { ids.append(try await store.insert(textInsertion("card \(index) {{name}}")).itemID) }
+        let host = WindowTransitionHost(rootView: PanelRootView(model: model, commands: PanelCommands(copy: { _ in }, dismiss: {}, openSettings: {})))
+        let window = show(host, CGSize(width: 924, height: 604))
+        model.panelDidOpen()
+        model.panelDidReveal()
+        await model.reload(.allClipboard)
+        model.toggleMark(ids[0])
+        model.toggleMark(ids[1])
+        await wait(120)
+        await model.compareMarked()
+        await wait(160)
+        #expect(model.hasSheet && !model.sheetTakesText)
+        model.closeSheet()
+        model.marks.clear()
+        await model.fillTemplate(ids[2])
+        await wait(160)
+        #expect(model.sheetTakesText)
+        model.closeSheet()
+        await model.delete(ids[3])
+        model.openRecentlyDeleted()
+        await wait(160)
+        model.closeSheet()
+        _ = try await store.saveFolder(ClipFolder(name: "Work"))
+        await model.reloadFolders()
+        model.setSource(.collection)
+        model.beginNewFolder()
+        await wait(160)
+        model.closeSheet()
+        model.addItem()
+        model.selectNewItemMode(.markdown)
+        model.updateNewItemText("# Title\n- one")
+        await wait(320)
+        model.discardAndContinue()
+        await wait(120)
+        #expect(!model.hasSheet)
+        // The window keeps the size it was given, whatever is on top.
+        #expect(window.frame.size == CGSize(width: 924, height: 604))
         window.orderOut(nil)
     }
 

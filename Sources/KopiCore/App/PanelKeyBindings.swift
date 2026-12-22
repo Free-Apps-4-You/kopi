@@ -27,6 +27,10 @@ public struct PanelKeyEvent: Sendable, Hashable {
     public var isCollectionShown: Bool
     /// A deletion can still be undone.
     public var canUndoDeletion: Bool
+    /// Text is selected in what is being previewed, so ⌘C means that text.
+    public var hasTextSelection: Bool
+    /// Several cards are chosen.
+    public var hasMarks: Bool
 
     public init(
         keyCode: UInt16,
@@ -37,7 +41,9 @@ public struct PanelKeyEvent: Sendable, Hashable {
         hasVisibleCard: Bool = false,
         visibleCardCount: Int = 0,
         isCollectionShown: Bool = false,
-        canUndoDeletion: Bool = false
+        canUndoDeletion: Bool = false,
+        hasTextSelection: Bool = false,
+        hasMarks: Bool = false
     ) {
         self.keyCode = keyCode
         self.characters = characters
@@ -48,6 +54,8 @@ public struct PanelKeyEvent: Sendable, Hashable {
         self.visibleCardCount = visibleCardCount
         self.isCollectionShown = isCollectionShown
         self.canUndoDeletion = canUndoDeletion
+        self.hasTextSelection = hasTextSelection
+        self.hasMarks = hasMarks
     }
 }
 
@@ -82,6 +90,13 @@ public enum PanelKeyAction: Sendable, Hashable {
     /// Copies the text of the selected card without its formatting.
     case copySelectionAsPlainText
     case moveSelection(GridDirection)
+    /// Moves the selection and chooses the cards on the way, to handle them together.
+    case extendSelection(GridDirection)
+    case selectAll
+    /// Lets go of the chosen cards.
+    case clearMarks
+    /// Lines the selected cards up in the paste queue.
+    case queueSelection
     case deleteSelection
     case undoDeletion
     /// Opens the selected link or file in its own application.
@@ -97,8 +112,9 @@ public enum PanelKeyAction: Sendable, Hashable {
 }
 
 /// Keyboard interaction of the panel: the arrow keys select, Return and ⌘C copy, ⇧⌘C
-/// copies plain text, Space previews, ⌘E edits, ⌘P pins, ⌘O opens, ⌘⌫ deletes, ⌘Z undoes
-/// a deletion and, on the collection shelf, ⌘V collects a copy.
+/// copies plain text, Space previews, ⌘E edits, ⌘P pins, ⌘O opens, ⌘L lines up for pasting,
+/// ⌘⌫ deletes, ⌘Z undoes a deletion and, on the collection shelf, ⌘V collects a copy. ⇧ with
+/// the arrow keys and ⌘A choose several cards, which the same keys then handle together.
 ///
 /// Kept apart from AppKit so every key the panel reacts to can be checked as data.
 public enum PanelKeyBindings {
@@ -113,6 +129,8 @@ public enum PanelKeyBindings {
     public static let oKeyCode: UInt16 = 31
     public static let zKeyCode: UInt16 = 6
     public static let deleteKeyCode: UInt16 = 51
+    public static let aKeyCode: UInt16 = 0
+    public static let lKeyCode: UInt16 = 37
     private static let arrows: [UInt16: GridDirection] = [123: .left, 124: .right, 125: .down, 126: .up]
     /// Virtual key codes of the top-row digits "1" … "9".
     public static let digitKeyCodes: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
@@ -121,25 +139,19 @@ public enum PanelKeyBindings {
         if event.presentation == .editor {
             return event.keyCode == escapeKeyCode ? .cancelEditor : .none
         }
-        if event.presentation == .preview {
-            if event.keyCode == escapeKeyCode { return .closePreview }
-            if event.keyCode == returnKeyCode || event.keyCode == keypadEnterKeyCode {
-                return event.hasVisibleCard ? .copySelection : .none
-            }
-            // Up and down stay with the preview, which may be scrolling.
-            if event.modifiers.isEmpty, let direction = arrows[event.keyCode], direction == .left || direction == .right {
-                return event.hasVisibleCard ? .moveSelection(direction) : .none
-            }
-            return .none
-        }
+        if event.presentation == .preview { return previewAction(for: event) }
 
         if event.modifiers.isEmpty, let direction = arrows[event.keyCode] {
             // While a search is being typed, left and right move through its text.
             let belongsToText = event.isTextEditing && (direction == .left || direction == .right)
             return event.hasVisibleCard && !belongsToText ? .moveSelection(direction) : .none
         }
+        if event.modifiers == [.shift], let direction = arrows[event.keyCode] {
+            // ⇧ selects text in a search that is being typed.
+            return event.hasVisibleCard && !event.isTextEditing ? .extendSelection(direction) : .none
+        }
         if event.keyCode == escapeKeyCode {
-            return .dismiss
+            return event.hasMarks ? .clearMarks : .dismiss
         }
         if event.keyCode == returnKeyCode || event.keyCode == keypadEnterKeyCode {
             return event.hasVisibleCard ? .copySelection : .none
@@ -150,6 +162,8 @@ public enum PanelKeyBindings {
             case eKeyCode: return event.hasVisibleCard ? .editSelection : .none
             case pKeyCode: return event.hasVisibleCard ? .togglePin : .none
             case oKeyCode: return event.hasVisibleCard ? .openSelection : .none
+            case lKeyCode: return event.hasVisibleCard ? .queueSelection : .none
+            case aKeyCode: return event.hasVisibleCard && !event.isTextEditing ? .selectAll : .none
             // Both keys edit the text of a search that is being typed.
             case deleteKeyCode: return event.hasVisibleCard && !event.isTextEditing ? .deleteSelection : .none
             case zKeyCode: return event.canUndoDeletion && !event.isTextEditing ? .undoDeletion : .none
@@ -169,5 +183,33 @@ public enum PanelKeyBindings {
             return event.isTextEditing || !event.hasVisibleCard ? .none : .togglePreview
         }
         return .none
+    }
+
+    /// The same keys as in the grid, all of them about the card being previewed. The search
+    /// field behind the preview may still hold text, which none of them edits.
+    private static func previewAction(for event: PanelKeyEvent) -> PanelKeyAction {
+        if event.keyCode == escapeKeyCode { return .closePreview }
+        if event.modifiers.isEmpty {
+            switch event.keyCode {
+            case spaceKeyCode: return .closePreview
+            case returnKeyCode, keypadEnterKeyCode: return event.hasVisibleCard ? .copySelection : .none
+            default:
+                // Up and down stay with the preview, which may be scrolling.
+                guard event.hasVisibleCard, let direction = arrows[event.keyCode], direction == .left || direction == .right else { return .none }
+                return .moveSelection(direction)
+            }
+        }
+        guard event.hasVisibleCard else { return .none }
+        if event.modifiers == [.command, .shift], event.keyCode == cKeyCode { return .copySelectionAsPlainText }
+        guard event.modifiers == [.command] else { return .none }
+        switch event.keyCode {
+        case cKeyCode: return event.hasTextSelection ? .none : .copySelection
+        case eKeyCode: return .editSelection
+        case pKeyCode: return .togglePin
+        case oKeyCode: return .openSelection
+        case lKeyCode: return .queueSelection
+        case deleteKeyCode: return .deleteSelection
+        default: return .none
+        }
     }
 }

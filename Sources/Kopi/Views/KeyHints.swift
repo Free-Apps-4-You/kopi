@@ -28,8 +28,8 @@ struct KeyHintBar: View, Equatable {
                 HStack(spacing: 5) {
                     KeyCap(keys: hint.keys)
                     Text(hint.label)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(KopiTheme.secondaryText)
                 }
                 .fixedSize()
             }
@@ -79,8 +79,8 @@ struct KeyCap: View {
 
     var body: some View {
         Text(keys)
-            .font(.system(size: 9, weight: .semibold, design: .rounded))
-            .foregroundStyle(.primary.opacity(0.78))
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundStyle(.primary.opacity(0.85))
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
             .background(Color.primary.opacity(contrast == .increased ? 0.16 : 0.07), in: RoundedRectangle(cornerRadius: 4, style: .continuous))

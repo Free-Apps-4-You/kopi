@@ -2,8 +2,38 @@ import AppKit
 import SwiftUI
 import KopiCore
 
+/// Which cards are on the wheel.
+enum RadialSource: String, CaseIterable, Identifiable {
+    case recent, pinned, collection
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self { case .recent: "clock"; case .pinned: "pin.fill"; case .collection: "tray.full.fill" }
+    }
+
+    var emptyMessage: String {
+        switch self {
+        case .recent: "Copy something to get started."
+        case .pinned: "No pinned cards yet"
+        case .collection: "The collection is empty"
+        }
+    }
+
+    func query(page: HistoryPage) -> HistoryQuery {
+        switch self {
+        case .recent: HistoryQuery(includesCollection: false, page: page)
+        case .pinned: HistoryQuery(scope: .pinned, sort: .recentlyPinned, page: page)
+        case .collection: HistoryQuery(scope: .collection, page: page)
+        }
+    }
+}
+
 @MainActor
 final class RadialState: ObservableObject {
+    @Published var source = RadialSource.recent
+    @Published var options = RadialOptions.default
+    /// The card is also pasted, not only copied.
+    @Published var pastesDirectly = false
     @Published var items: [ClipboardItemSummary] = []
     @Published var selected: Int?
     @Published var controlsY = RadialGeometry.dockCenterY
@@ -18,7 +48,7 @@ final class RadialState: ObservableObject {
     @Published var presented = false
     @Published var trigger = RadialTrigger.optionSpace
     @Published var message = "No cards here yet"
-    var pageCount: Int { max(1, (totalCount + 7) / 8) }
+    var pageCount: Int { max(1, (totalCount + options.segmentCount - 1) / options.segmentCount) }
     var selectedItem: ClipboardItemSummary? {
         guard let selected, items.indices.contains(selected), !loading else { return nil }
         return items[selected]
@@ -47,10 +77,21 @@ final class RadialController {
     private var activationPoint = NSPoint.zero
     private var lastPointer = NSPoint.zero
     private var isOpen = false
-    private var isLatched = false
+    /// Kept in the state alone: the wheel explains itself differently while nothing is held.
+    private var isLatched: Bool {
+        get { state.isLatched }
+        set { state.isLatched = newValue }
+    }
     private var keyboardWatch = KeyboardWatch()
     private var openedAt = Date.distantPast
-    private var cache: [Int: HistoryPageResult] = [:]
+    private var cache: [CacheKey: HistoryPageResult] = [:]
+    private struct CacheKey: Hashable {
+        let source: RadialSource
+        let page: Int
+    }
+    var pasteSender = PasteSender()
+    /// Points on screen for one point of the wheel's own geometry.
+    private var scale: CGFloat { CGFloat(state.options.size.scale) }
 
     init(store: HistoryStore, service: ClipboardService, previews: PreviewStore, panel: PanelController) {
         self.store = store
@@ -59,7 +100,12 @@ final class RadialController {
         clipboardPanel = panel
     }
 
-    func configure(enabled: Bool, trigger: RadialTrigger, usesDepthEffects: Bool) {
+    func configure(enabled: Bool, trigger: RadialTrigger, usesDepthEffects: Bool, options: RadialOptions, pastesDirectly: Bool) {
+        if state.options != options {
+            finish(commit: false)
+            state.options = options
+        }
+        state.pastesDirectly = pastesDirectly
         if state.usesDepthEffects != usesDepthEffects { state.usesDepthEffects = usesDepthEffects }
         toast.usesDepthEffects = usesDepthEffects
         if !enabled || state.trigger != trigger { finish(commit: false) }
@@ -87,7 +133,6 @@ final class RadialController {
         guard isOpen, !isLatched else { return }
         if RadialHold.staysOpen(after: Date().timeIntervalSince(openedAt), hasSelection: state.selected != nil) {
             isLatched = true
-            state.isLatched = true
             PanelDiagnostics.event("Radial picker stays open after a tap")
         } else {
             finish(commit: true)
@@ -98,13 +143,13 @@ final class RadialController {
         guard !isOpen, clipboardPanel?.isVisible != true else { return }
         isOpen = true
         isLatched = false
-        state.isLatched = false
         openedAt = Date()
         keyboardWatch = KeyboardWatch()
         PanelDiagnostics.event("Opening radial picker")
         generation = UUID()
         cache.removeAll()
         target = NSWorkspace.shared.frontmostApplication
+        state.source = .recent
         state.page = 0
         state.shownPage = 0
         state.totalCount = 0
@@ -115,9 +160,9 @@ final class RadialController {
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
         let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
-        let width = CGFloat(RadialGeometry.windowWidth)
-        let height = CGFloat(RadialGeometry.windowHeight)
-        let above = CGFloat(RadialGeometry.wheelCenterY)
+        let width = CGFloat(RadialGeometry.windowWidth) * scale
+        let height = CGFloat(RadialGeometry.windowHeight) * scale
+        let above = CGFloat(RadialGeometry.wheelCenterY) * scale
         let below = height - above
         center = NSPoint(x: min(max(pointer.x, bounds.minX + width / 2), bounds.maxX - width / 2),
                          y: min(max(pointer.y, bounds.minY + below), bounds.maxY - above))
@@ -126,6 +171,7 @@ final class RadialController {
         window.contentView = RadialWindowContent(rootView: RadialView(state: state, previews: previews,
             choose: { [weak self] index in self?.finish(commit: true, chosen: index) },
             page: { [weak self] delta in self?.switchPage(delta) },
+            show: { [weak self] source in self?.show(source) },
             cancel: { [weak self] in self?.finish(commit: false) }))
         window.setFrame(NSRect(x: center.x - width / 2, y: center.y - below, width: width, height: height), display: true)
         window.present()
@@ -146,8 +192,8 @@ final class RadialController {
             }
             if event.type == .leftMouseDown, event.window === self.window {
                 let pointer = NSEvent.mouseLocation
-                let x = pointer.x - self.center.x
-                let y = pointer.y - self.center.y
+                let x = (pointer.x - self.center.x) / self.scale
+                let y = (pointer.y - self.center.y) / self.scale
                 let dockTop = CGFloat(self.state.controlsY - RadialGeometry.wheelCenterY - 36)
                 let dockBottom = CGFloat(RadialGeometry.windowHeight - RadialGeometry.wheelCenterY)
                 let inDock = abs(x) < 180 && y < -dockTop && y > -dockBottom
@@ -196,10 +242,15 @@ final class RadialController {
         case 123: switchPage(-1)
         case 124: switchPage(1)
         case 48: selectNext(backwards: event.modifierFlags.contains(.shift))
+        // R, P and C by their place on the keyboard: ⌥ is often still held, and types other
+        // characters with them.
+        case 15 where state.trigger != .optionR || isLatched: show(.recent)
+        case 35: show(.pinned)
+        case 8: show(.collection)
         case 125, 126: selectNext(backwards: event.keyCode == 126)
         default:
             if let character = event.charactersIgnoringModifiers?.first, let number = character.wholeNumberValue,
-               (1...8).contains(number), state.items.indices.contains(number - 1), !state.loading {
+               (1...state.options.segmentCount).contains(number), state.items.indices.contains(number - 1), !state.loading {
                 state.selected = number - 1
                 lastPointer = NSEvent.mouseLocation
             } else { return false }
@@ -212,11 +263,12 @@ final class RadialController {
         let pointer = NSEvent.mouseLocation
         guard hypot(pointer.x - lastPointer.x, pointer.y - lastPointer.y) > 0.5 else { return }
         lastPointer = pointer
-        let x = pointer.x - center.x
-        let y = pointer.y - center.y
-        let isAtOrigin = hypot(pointer.x - activationPoint.x, pointer.y - activationPoint.y) < 12
+        let x = (pointer.x - center.x) / scale
+        let y = (pointer.y - center.y) / scale
+        let isAtOrigin = hypot(pointer.x - activationPoint.x, pointer.y - activationPoint.y) < state.options.activationDistance
         let controlsBoundary = CGFloat(state.controlsY - RadialGeometry.wheelCenterY - 36)
-        let selection = isAtOrigin || y < -controlsBoundary ? nil : RadialSelection.index(x: x, y: y, count: state.items.count, previous: state.selected)
+        let selection = isAtOrigin || y < -controlsBoundary ? nil
+            : RadialSelection.index(x: x, y: y, count: state.items.count, previous: state.selected, cancelRadius: state.options.cancelRadius)
         if state.selected != selection { state.selected = selection }
     }
 
@@ -226,6 +278,13 @@ final class RadialController {
         let index = state.selected ?? (backwards ? 0 : -1)
         state.selected = (index + (backwards ? count - 1 : 1)) % count
         lastPointer = NSEvent.mouseLocation
+    }
+
+    private func show(_ source: RadialSource) {
+        guard state.source != source else { return }
+        state.source = source
+        state.page = 0
+        load()
     }
 
     private func switchPage(_ delta: Int) {
@@ -240,15 +299,15 @@ final class RadialController {
         loadTask?.cancel()
         generation = UUID()
         let token = generation
-        let page = state.page
-        let key = page
+        let query = state.source.query(page: HistoryPage(offset: state.page * state.options.segmentCount, limit: state.options.segmentCount))
+        let key = CacheKey(source: state.source, page: state.page)
         state.selected = nil
         state.loading = true
         lastPointer = NSEvent.mouseLocation
         if let cached = cache[key] { apply(cached); return }
         loadTask = Task { @MainActor [weak self, store] in
             do {
-                let result = try await store.page(HistoryQuery(includesCollection: false, page: HistoryPage(offset: page * 8, limit: 8)))
+                let result = try await store.page(query)
                 guard let self, self.isOpen, self.generation == token, !Task.isCancelled else { return }
                 self.cache[key] = result
                 self.apply(result)
@@ -267,7 +326,7 @@ final class RadialController {
         state.items = result.items
         state.totalCount = result.totalCount
         state.loading = false
-        state.message = "Copy something to get started."
+        state.message = state.source.emptyMessage
     }
 
     private func finish(commit: Bool, restoreFocus: Bool = true, chosen: Int? = nil) {
@@ -299,11 +358,15 @@ final class RadialController {
                 return
             }
             do {
-                _ = try await service.copyToPasteboard(item.id)
+                let copy = try await service.copyCard(item.id)
                 if generation == closing, !isOpen, restoreFocus, NSApp.isActive, let target, !target.isTerminated { target.activate() }
-                toast.show("Copied to clipboard", on: ScreenGeometry.displayUnderPointer())
+                if state.pastesDirectly, copy.isComplete, generation == closing, !isOpen, restoreFocus {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    if !isOpen, await pasteSender.paste() { return }
+                }
+                toast.show(copy.message, on: ScreenGeometry.displayUnderPointer())
             } catch {
-                toast.show("Couldn’t copy this card", on: ScreenGeometry.displayUnderPointer())
+                toast.show(userFacingDescription(error), on: ScreenGeometry.displayUnderPointer())
             }
         }
     }

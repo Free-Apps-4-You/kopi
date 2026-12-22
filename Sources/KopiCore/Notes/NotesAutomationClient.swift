@@ -14,6 +14,9 @@ public actor NotesAutomationClient: NotesClient {
         var plainText: String?
         var bodyHTML: String?
         var inspection: NotesBodyInspection?
+        /// Notes reported a change whose body has not been read yet. It is asked for again
+        /// until it arrives; the text known so far stays searchable meanwhile.
+        var needsReading = false
     }
 
     private let runner: any NotesAutomationRunning
@@ -134,6 +137,11 @@ public actor NotesAutomationClient: NotesClient {
             let location = NotesNoteLocation(id: id, folderID: record.folderID)
             let contents = try await runner.noteContents(for: [location])
             try requireCurrentConnection(generation)
+            // It may have been locked while its body was being read.
+            if let current = notes[id], current.summary.isProtected {
+                loaded.append(NotesNote(metadata: metadata(for: current), bodyHTML: "", plainText: ""))
+                continue
+            }
             guard let content = contents.first(where: { $0.id == id }) else {
                 loaded.append(NotesNote(metadata: metadata(for: record), bodyHTML: "", plainText: ""))
                 continue
@@ -221,6 +229,7 @@ public actor NotesAutomationClient: NotesClient {
         // note whose modification date moved is seen as changed.
         let pending = changedNoteIDs(in: summaries)
         replaceIndex(with: summariesByFolder)
+        for id in pending { notes[id]?.needsReading = true }
 
         let total = summaries.count
         guard total > 0 else {
@@ -337,7 +346,7 @@ public actor NotesAutomationClient: NotesClient {
     private func changedNoteIDs(in summaries: [NotesNoteSummary]) -> Set<NotesNoteID> {
         Set(summaries.compactMap { summary in
             guard !summary.isProtected else { return nil }
-            guard let record = notes[summary.id], record.inspection != nil else { return summary.id }
+            guard let record = notes[summary.id], record.inspection != nil, !record.needsReading else { return summary.id }
             guard record.summary.modificationDate == summary.modificationDate else { return summary.id }
             guard summary.folderID == nil || record.folderID == summary.folderID else { return summary.id }
             return nil
@@ -354,6 +363,7 @@ public actor NotesAutomationClient: NotesClient {
         record.plainText = content.plainText
         record.bodyHTML = content.bodyHTML
         record.inspection = NotesTextCompatibility.inspect(bodyHTML: content.bodyHTML)
+        record.needsReading = false
         notes[content.id] = record
         return record
     }

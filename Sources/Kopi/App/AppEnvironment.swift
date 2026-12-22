@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import KopiCore
 
@@ -16,6 +17,10 @@ final class AppEnvironment {
     let service: ClipboardService
     let search: ClipboardSearchController
     let maintenance: HistoryMaintenance
+    /// Reads the text in copied images, so they can be searched.
+    let imageText: ImageTextIndexer
+    private var imageTextSubscription: AnyCancellable?
+    private var memoryPressure: (any DispatchSourceMemoryPressure)?
     let captureStatus: ClipboardCaptureStatus
     let notes: any NotesClient
     let notesModel: NotesTabViewModel
@@ -26,6 +31,8 @@ final class AppEnvironment {
     var showRadial: (() -> Void)?
 
     private(set) var startupNotice: String?
+    /// The work after launch is done, so costly extras may begin.
+    private var isTidy = false
 
     private init(
         settings: KopiSettingsStore,
@@ -53,6 +60,7 @@ final class AppEnvironment {
         self.notesModel = notesModel
         self.previews = previews
         self.panelModel = panelModel
+        imageText = ImageTextIndexer(store: store)
     }
 
     // MARK: - Building
@@ -188,10 +196,30 @@ final class AppEnvironment {
             await applyToService(settings.settings)
             await service.start(captureExistingClipboard: settings.settings.capturesClipboardOnLaunch)
             await maintenance.start { [weak panelModel] in await panelModel?.historyDidChange() }
+            await maintenance.applyRules()
+            let imageText = self.imageText
+            imageTextSubscription = captureStatus.$latestCapture.compactMap { $0 }.filter { $0.summary.kind == .image }.sink { _ in
+                Task { await imageText.wake() }
+            }
+            releaseMemoryUnderPressure()
             await panelModel.warmUp()
         } catch {
             startupNotice = "Kopi could not open its history: \(error.localizedDescription)"
         }
+    }
+
+    /// Decoded pictures are only a convenience, and make way when the Mac runs short of memory.
+    private func releaseMemoryUnderPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.previews.releaseUnused()
+                Task { await self.processor.clearThumbnails() }
+            }
+        }
+        source.activate()
+        memoryPressure = source
     }
 
     /// Upkeep of what earlier runs left behind. It can take a while with a large history,
@@ -205,6 +233,8 @@ final class AppEnvironment {
         } catch {
             panelModel.queueStatus("Some earlier image files could not be restored. New copies will still be captured.")
         }
+        await imageText.setEnabled(settings.settings.searchesImageText)
+        isTidy = true
         guard !store.hasDamagedHistoryAside else { return }
         // The age leaves files alone that another running copy of Kopi is just storing.
         _ = try? await store.sweepAssetDirectory(minimumAge: 300)
@@ -212,6 +242,7 @@ final class AppEnvironment {
 
     /// Ends the session, which is what clears "Current session" history on a normal quit.
     func shutdown() async {
+        await imageText.setEnabled(false)
         await service.stop()
         await maintenance.stop()
         await panelModel.finishPendingDeletion()
@@ -226,7 +257,9 @@ final class AppEnvironment {
     private func applyToService(_ settings: KopiSettings) async {
         await service.setExcludedApplications(settings.exclusion)
         await service.setSkipsConfidentialCopies(settings.skipsConfidentialCopies)
-        await service.setCapturePaused(settings.isCapturePaused)
+        await service.setCapturePaused(settings.isCapturePaused && !settings.pauseIsOver())
+        await maintenance.setRules(storageLimit: settings.storageLimit, deletedCardRetention: settings.deletedCardRetention)
+        if isTidy { await imageText.setEnabled(settings.searchesImageText) }
     }
 
     /// Clear History, either after a confirmation of its own or from Settings, which
@@ -237,7 +270,7 @@ final class AppEnvironment {
                 NSApp.activate()
                 let alert = NSAlert()
                 alert.messageText = "Clear clipboard history?"
-                alert.informativeText = "Unpinned cards are removed. Pinned and collected cards are kept."
+                alert.informativeText = "Unpinned cards and everything in Recently Deleted are removed for good. Pinned and collected cards are kept."
                 alert.addButton(withTitle: "Clear History")
                 alert.addButton(withTitle: "Cancel")
                 guard alert.runModal() == .alertFirstButtonReturn else { return }

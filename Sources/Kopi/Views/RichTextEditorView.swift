@@ -2,6 +2,19 @@ import AppKit
 import SwiftUI
 import KopiCore
 
+/// The editor with the same frame around its text as every other field has. The toolbar stays
+/// above it.
+struct RichTextField: View {
+    @Binding var document: RichTextDocument
+
+    var body: some View {
+        RichTextEditorView(document: $document)
+            .background {
+                Color.clear.kopiInputSurface().padding(.top, RichTextEditorHost.toolbarHeight + RichTextEditorHost.toolbarSpacing)
+            }
+    }
+}
+
 /// Native rich-text editing preserves tables, paragraph styles and inline formatting.
 /// Saves carry the full attributed document as HTML and RTF alongside searchable text.
 struct RichTextEditorView: NSViewRepresentable {
@@ -50,6 +63,8 @@ final class RichTextEditorHost: NSView {
     let textView = FormattingTextView()
 
     private let scrollView = NSScrollView()
+    static let toolbarHeight: CGFloat = 28
+    static let toolbarSpacing: CGFloat = 8
 
     init() {
         super.init(frame: .zero)
@@ -76,7 +91,7 @@ final class RichTextEditorHost: NSView {
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = false
-        scrollView.borderType = .bezelBorder
+        scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         let toolbar = NSStackView(views: [
@@ -91,7 +106,7 @@ final class RichTextEditorHost: NSView {
             toolbarButton(symbol: "paintpalette", action: #selector(FormattingTextView.showColorPicker), tooltip: "Text color")
         ])
         toolbar.orientation = .horizontal
-        toolbar.spacing = 4
+        toolbar.spacing = 5
         toolbar.translatesAutoresizingMaskIntoConstraints = false
 
         let styles = NSPopUpButton()
@@ -99,13 +114,16 @@ final class RichTextEditorHost: NSView {
         styles.target = textView
         styles.action = #selector(FormattingTextView.applyStyle(_:))
         styles.setAccessibilityLabel("Paragraph style")
+        styles.controlSize = .regular
+        styles.font = .systemFont(ofSize: 12)
         toolbar.insertArrangedSubview(styles, at: 0)
         addSubview(toolbar)
         addSubview(scrollView)
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: topAnchor),
             toolbar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 6),
+            toolbar.heightAnchor.constraint(equalToConstant: Self.toolbarHeight),
+            scrollView.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: Self.toolbarSpacing),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -121,7 +139,9 @@ final class RichTextEditorHost: NSView {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window else { return }
+            // SwiftUI attaches the view once more when it starts to leave. By then the keyboard
+            // belongs to the search field again.
+            guard let self, let window = self.window, !self.textView.hasGivenUpKeyboard else { return }
             window.makeFirstResponder(self.textView)
         }
     }
@@ -132,9 +152,13 @@ final class RichTextEditorHost: NSView {
 
     private func toolbarButton(symbol: String, action: Selector, tooltip: String) -> NSButton {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) ?? NSImage()
-        let button = KopiTooltipButton(image: image, target: textView, action: action)
+        // The accent of Kopi. A tint would be overruled by the one chosen for macOS.
+        let look = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor(KopiTheme.accent)]))
+        let button = KopiTooltipButton(image: image.withSymbolConfiguration(look) ?? image, target: textView, action: action)
         button.bezelStyle = .texturedRounded
-        button.controlSize = .small
+        button.controlSize = .regular
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
         button.hintText = tooltip
         return button
     }
@@ -142,6 +166,15 @@ final class RichTextEditorHost: NSView {
 
 /// Text view that owns the ⌘B, ⌘I and ⌘U shortcuts of the editor.
 final class FormattingTextView: NSTextView {
+    /// The keyboard went to something else while the editor was on screen.
+    private(set) var hasGivenUpKeyboard = false
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        if window != nil { hasGivenUpKeyboard = true }
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
@@ -212,8 +245,11 @@ final class FormattingTextView: NSTextView {
     }
 
     @objc func checklist() {
-        if string.isEmpty {
-            insertFormatted(NSAttributedString(string: "☐ ", attributes: typingAttributes), replacementRange: selectedRange())
+        // An empty last line has nothing to transform, and neither has an empty text.
+        let paragraph = (string as NSString).paragraphRange(for: selectedRange())
+        if paragraph.length == 0 {
+            insertFormatted(NSAttributedString(string: "☐ ", attributes: typingAttributes), replacementRange: paragraph)
+            window?.makeFirstResponder(self)
             return
         }
         transformSelection(paragraphs: true) { text in

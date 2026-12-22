@@ -11,14 +11,21 @@ import KopiCore
 @MainActor
 final class NotesTabViewModel: ObservableObject {
     struct Preview: Identifiable {
-        let metadata: NotesNoteMetadata
+        var metadata: NotesNoteMetadata
         var note: NotesNote?
         var richText: RichTextDocument?
         var isLoading = true
         var error: String?
 
         var id: NotesNoteID { metadata.id }
+
+        /// A locked note, without anything of its content.
+        static func locked(_ metadata: NotesNoteMetadata) -> Preview {
+            Preview(metadata: metadata, isLoading: false, error: NotesTabViewModel.lockedMessage)
+        }
     }
+
+    nonisolated static let lockedMessage = "This note is locked. Unlock it in Apple Notes to read or copy it."
 
     @Published var selection: NotesNoteID?
     /// The note a key press moved to, which the grid brings into view.
@@ -268,10 +275,29 @@ final class NotesTabViewModel: ObservableObject {
         guard connectionGeneration == generation, folderRevision == revision, !Task.isCancelled else { return }
         let updated = Self.sortedByModification(collected)
         if notes != updated { notes = updated }
-        // A deleted note cannot leave a stale preview on screen.
-        if let preview, !updated.contains(where: { $0.id == preview.id }) { closePreview() }
+        updatePreview(from: updated)
         state = notes.isEmpty ? .empty : .loaded
         await applyFilter()
+    }
+
+    /// Keeps an open preview in step with Apple Notes: a deleted note closes it, a locked one
+    /// loses its content at once, and a changed one shows its new text.
+    private func updatePreview(from notes: [NotesNoteMetadata]) {
+        guard let preview else { return }
+        guard let current = notes.first(where: { $0.id == preview.id }) else {
+            closePreview()
+            return
+        }
+        guard current != preview.metadata else { return }
+        if current.isProtected {
+            previewRequestID = UUID()
+            self.preview = .locked(current)
+        } else {
+            let isUnlocked = preview.metadata.isProtected
+            self.preview?.metadata = current
+            guard isUnlocked || current.modificationDate != preview.metadata.modificationDate || current.excerpt != preview.metadata.excerpt else { return }
+            Task { await loadPreview(current) }
+        }
     }
 
     /// Folders the user included, or all folders before anything was chosen.
@@ -292,6 +318,8 @@ final class NotesTabViewModel: ObservableObject {
 
     func setIncluded(_ included: Bool, for folder: NotesFolder, confirmed: Bool = false) {
         objectWillChange.send()
+        // Until a first choice every folder is read, so leaving one out keeps the others.
+        if folderSelection.usesDefaultWhenEmpty { folders.forEach { folderSelection.setIncluded(true, for: $0.id) } }
         folderSelection.setIncluded(included, for: folder.id)
         settings.update {
             $0.notesFolderIDs = folderSelection.includedFolderIDs.map(\.rawValue).sorted()
@@ -335,6 +363,18 @@ final class NotesTabViewModel: ObservableObject {
 
     // MARK: - Search
 
+    /// Whether the cards on show answer what the search field asks for.
+    var isSettled: Bool { appliedSearchText == searchText }
+    private var appliedSearchText = ""
+
+    /// Brings the cards up to date with the search field at once. Return can be pressed
+    /// faster than a search is answered, and means the card the user searched for.
+    func settle() async {
+        guard !isSettled else { return }
+        filterTask?.cancel()
+        await applyFilter()
+    }
+
     private func scheduleFilter() {
         filterTask?.cancel()
         filterTask = Task { [weak self] in
@@ -347,6 +387,7 @@ final class NotesTabViewModel: ObservableObject {
     private func applyFilter() async {
         guard state.showsNoteList || state == .empty else {
             if !filteredNotes.isEmpty { filteredNotes = [] }
+            appliedSearchText = searchText
             return
         }
         let generation = connectionGeneration
@@ -358,6 +399,7 @@ final class NotesTabViewModel: ObservableObject {
         guard !query.isEmpty else {
             let result = notes.filter { folderIDs.contains($0.folderID) }
             if filteredNotes != result { filteredNotes = result }
+            appliedSearchText = originalQuery
             return
         }
         do {
@@ -366,6 +408,7 @@ final class NotesTabViewModel: ObservableObject {
                   sourceFilter == originalSource, folderIDs == sourceFolderIDs(), notes == snapshot,
                   state.showsNoteList || state == .empty else { return }
             if filteredNotes != result { filteredNotes = result }
+            appliedSearchText = originalQuery
         } catch {
             guard !Task.isCancelled, connectionGeneration == generation, searchText == originalQuery else { return }
             statusMessage = userFacingDescription(error)
@@ -382,17 +425,39 @@ final class NotesTabViewModel: ObservableObject {
     // MARK: - Notes
 
     func preparePreview(_ metadata: NotesNoteMetadata) async {
+        let metadata = current(metadata)
+        guard !metadata.isProtected else {
+            previewRequestID = UUID()
+            preview = .locked(metadata)
+            return
+        }
+        preview = Preview(metadata: metadata)
+        await loadPreview(metadata)
+    }
+
+    /// The note as it was listed last. A card or a preview may hold an older state of it.
+    private func current(_ metadata: NotesNoteMetadata) -> NotesNoteMetadata {
+        notes.first { $0.id == metadata.id } ?? metadata
+    }
+
+    /// Reads a note into the open preview. What it shows already stays until then.
+    private func loadPreview(_ metadata: NotesNoteMetadata) async {
         let requestID = UUID()
         previewRequestID = requestID
-        preview = Preview(metadata: metadata)
         do {
             let loaded = try await client.notes(withIDs: [metadata.id])
             guard previewRequestID == requestID else { return }
+            // Locked since it was listed.
+            if let note = loaded.first, note.metadata.isProtected {
+                preview = .locked(note.metadata)
+                return
+            }
             let document = loaded.first.flatMap { RichTextCoding.document(fromHTML: $0.bodyHTML) }
             guard previewRequestID == requestID else { return }
             preview?.note = loaded.first
             preview?.richText = document
             preview?.isLoading = false
+            preview?.error = nil
         } catch {
             guard previewRequestID == requestID else { return }
             preview?.isLoading = false
@@ -424,6 +489,10 @@ final class NotesTabViewModel: ObservableObject {
     @discardableResult
     func copyText(of metadata: NotesNoteMetadata) async -> Bool {
         selection = metadata.id
+        guard !current(metadata).isProtected else {
+            showStatus(Self.lockedMessage)
+            return false
+        }
         let note: NotesNote?
         if let loaded = preview?.note, loaded.id == metadata.id {
             note = loaded
@@ -432,6 +501,10 @@ final class NotesTabViewModel: ObservableObject {
         }
         guard let note else {
             showStatus("The note could not be read.")
+            return false
+        }
+        guard !note.metadata.isProtected, !current(metadata).isProtected else {
+            showStatus(Self.lockedMessage)
             return false
         }
         let document = (preview?.note?.id == note.id ? preview?.richText : nil)

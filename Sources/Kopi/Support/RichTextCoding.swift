@@ -7,16 +7,48 @@ import KopiCore
 enum RichTextCoding {
     /// Rich text as stored in the database.
     static func document(fromRTF data: Data) -> RichTextDocument? {
-        guard let attributed = try? NSAttributedString(
-            data: data,
-            options: [.documentType: NSAttributedString.DocumentType.rtf],
-            documentAttributes: nil
-        ) else { return nil }
+        guard let attributed = attributedString(fromRTF: data) else { return nil }
         // The stored bytes are the most faithful form there is, so they are kept rather
         // than encoded again; see ``completed(_:)`` for the HTML an edit needs.
         var document = document(from: attributed, preservesEncodings: false)
         document.preservedRTF = data
         return document
+    }
+
+    private static func attributedString(fromRTF data: Data) -> NSAttributedString? {
+        (try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil))
+            .map(withListMarkers)
+    }
+
+    /// Writes the bullets and numbers of lists into the text, where they used to be.
+    ///
+    /// Newer versions of macOS leave them out when reading RTF and expect the text view to draw
+    /// them, which only happens in a view of the newer text system. Without this, copied lists
+    /// lost their markers in previews and in the editor. The markers are not doubled on the way
+    /// out: macOS recognises them when it writes RTF or HTML.
+    static func withListMarkers(_ attributed: NSAttributedString) -> NSAttributedString {
+        let full = NSRange(location: 0, length: attributed.length)
+        var insertions: [(location: Int, marker: String)] = []
+        let string = attributed.string as NSString
+        attributed.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
+            guard let list = (value as? NSParagraphStyle)?.textLists.last else { return }
+            var location = range.location
+            while location < NSMaxRange(range) {
+                let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
+                if paragraph.location >= range.location, string.character(at: paragraph.location) != 0x09 {
+                    let number = attributed.itemNumber(in: list, at: paragraph.location)
+                    insertions.append((paragraph.location, "\t\(list.marker(forItemNumber: max(1, number)))\t"))
+                }
+                location = max(NSMaxRange(paragraph), location + 1)
+            }
+        }
+        guard !insertions.isEmpty else { return attributed }
+        let result = NSMutableAttributedString(attributedString: attributed)
+        for insertion in insertions.reversed() {
+            result.insert(NSAttributedString(string: insertion.marker, attributes: attributed.attributes(at: insertion.location, effectiveRange: nil)),
+                          at: insertion.location)
+        }
+        return result
     }
 
     /// HTML as stored in the database. HTML conversion belongs to the main thread.
@@ -49,7 +81,7 @@ enum RichTextCoding {
     /// Adds the HTML form to a document that only carries RTF, before it is stored.
     static func completed(_ document: RichTextDocument) -> RichTextDocument {
         guard document.preservedHTML == nil, let data = document.preservedRTF,
-              let attributed = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
+              let attributed = attributedString(fromRTF: data)
         else { return document }
         var completed = document
         completed.preservedHTML = html(of: attributed)
@@ -129,10 +161,7 @@ enum RichTextCoding {
 
     /// Attributed string the editor edits and the preview draws.
     static func attributedString(from document: RichTextDocument) -> NSAttributedString {
-        if let data = document.preservedRTF,
-           let attributed = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) {
-            return attributed
-        }
+        if let data = document.preservedRTF, let attributed = attributedString(fromRTF: data) { return attributed }
         let result = NSMutableAttributedString()
         for run in document.runs {
             var attributes: [NSAttributedString.Key: Any] = [

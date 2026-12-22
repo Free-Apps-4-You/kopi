@@ -8,6 +8,7 @@ struct RadialView: View {
     let previews: PreviewStore
     let choose: (Int) -> Void
     let page: (Int) -> Void
+    var show: (RadialSource) -> Void = { _ in }
     let cancel: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -18,7 +19,8 @@ struct RadialView: View {
                                                y: RadialGeometry.wheelCenterY / RadialGeometry.windowHeight)
 
     private var shown: Bool { entrance.value && state.presented }
-    private var action: String { "copy" }
+    private var action: String { state.pastesDirectly ? "paste" : "copy" }
+    private var scale: CGFloat { CGFloat(state.options.size.scale) }
     private let wheelSize = RadialGeometry.outerRadius * 2
 
     var body: some View {
@@ -56,6 +58,10 @@ struct RadialView: View {
         }
         .onAppear { entrance.value = true }
         .environment(\.kopiDepthEnabled, state.usesDepthEffects)
+        // The whole wheel is laid out in one size and drawn in another, so its geometry and
+        // that of the pointer stay the same.
+        .scaleEffect(scale, anchor: .topLeading)
+        .frame(width: RadialGeometry.windowWidth * scale, height: RadialGeometry.windowHeight * scale, alignment: .topLeading)
     }
 
     private func segment(_ item: ClipboardItemSummary, index: Int) -> some View {
@@ -70,14 +76,20 @@ struct RadialView: View {
                     .opacity(reduceTransparency ? 1 : (selected ? 0.552 : 0.216)), style: FillStyle(eoFill: count == 1))
                 if item.kind == .image {
                     RadialImagePreview(item: item, previews: previews, layout: RadialContentLayout(index: index, count: count), bounds: bounds, reduceTransparency: reduceTransparency)
+                } else if let color = item.radialColor {
+                    RadialSwatch(color: color, rect: RadialContentLayout(index: index, count: count).imageRect(aspectRatio: 1.35))
                 } else {
                     segmentText(item, index: index)
                 }
-                Text("\(index + 1)")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(selected ? KopiTheme.accent : .secondary)
-                    .frame(width: 22, height: 22)
-                    .position(x: 220 + cos(angle) * 67, y: 220 + sin(angle) * 67)
+                HStack(spacing: 4) {
+                    Text("\(index + 1)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(selected ? KopiTheme.accent : KopiTheme.secondaryText)
+                    if let icon = AppIcons.icon(for: item.sourceApp?.bundleIdentifier) {
+                        Image(decorative: icon, scale: 2).resizable().frame(width: 14, height: 14)
+                    }
+                }
+                .position(x: 220 + cos(angle) * 67, y: 220 + sin(angle) * 67)
                 shape.stroke(selected ? KopiTheme.accent : Color.primary.opacity(0.14), lineWidth: selected ? 1.5 : 0.75)
             }
             .frame(width: wheelSize, height: wheelSize)
@@ -127,12 +139,19 @@ struct RadialView: View {
             VStack(spacing: 5) {
                 if state.loading {
                     ProgressView().controlSize(.small)
+                } else if let item = state.selectedItem {
+                    // What is about to be taken, where the eye already is.
+                    Image(systemName: item.radialColor == nil ? KindBadge.symbol(for: item.kind) : "paintpalette")
+                        .font(.system(size: 14, weight: .medium)).foregroundStyle(KopiTheme.accent)
+                    Text(item.radialColor == nil ? item.kind.displayName : "Color").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary)
+                    Text(CardTimestamp.short(for: item.lastCopiedAt)).font(.system(size: 10, weight: .medium)).monospacedDigit()
                 } else {
-                    Image(systemName: "xmark").font(.system(size: 13, weight: .medium))
-                    Text("Cancel").font(.system(size: 9, weight: .medium))
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
+                    Text("Cancel").font(.system(size: 11, weight: .medium))
                 }
             }
-            .foregroundStyle(.secondary).frame(width: 92, height: 92)
+            .lineLimit(1)
+            .foregroundStyle(KopiTheme.secondaryText).frame(width: 92, height: 92)
             .background(KopiTheme.surface.opacity(reduceTransparency ? 1 : 0.42), in: Circle())
             .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
             .contentShape(Circle())
@@ -144,37 +163,82 @@ struct RadialView: View {
 
     private var dock: some View {
         VStack(spacing: 9) {
-            HStack(spacing: 4) {
-                Label("Recent", systemImage: "clock")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(KopiTheme.accent)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 12)
-                Text(state.items.isEmpty ? state.message : "\(state.totalCount) clips")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Divider().frame(height: 17).padding(.horizontal, 7)
-                Button { page(-1) } label: { Image(systemName: "chevron.left").frame(width: 20, height: 26) }
-                    .disabled(state.page == 0 || state.loading).accessibilityLabel("Previous eight cards")
-                Text("\(state.page + 1)/\(state.pageCount)").font(.system(size: 10, weight: .medium, design: .rounded))
-                    .monospacedDigit().foregroundStyle(.secondary).frame(width: 38)
-                Button { page(1) } label: { Image(systemName: "chevron.right").frame(width: 20, height: 26) }
-                    .disabled(state.page + 1 >= state.pageCount || state.loading).accessibilityLabel("Next eight cards")
+            HStack(spacing: 2) {
+                ForEach(RadialSource.allCases) { source in
+                    let isShown = state.source == source
+                    Button { show(source) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: source.symbol).font(.system(size: 10, weight: .semibold))
+                            if isShown { Text(source.title).font(.system(size: 11, weight: .semibold)) }
+                        }
+                        .fixedSize()
+                        .foregroundStyle(isShown ? KopiTheme.accent : KopiTheme.secondaryText)
+                        .padding(.horizontal, 8).frame(height: 24)
+                        .background(isShown ? KopiTheme.accentWash : .clear, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .accessibilityLabel("Show \(source.title.lowercased()) cards")
+                    .accessibilityAddTraits(isShown ? [.isSelected] : [])
+                }
+                Text(state.items.isEmpty ? (state.loading ? "" : state.message) : "\(state.totalCount) card\(state.totalCount == 1 ? "" : "s")")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(KopiTheme.secondaryText)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+                if state.pageCount > 1 {
+                    Divider().frame(height: 17).padding(.horizontal, 3)
+                    Button { page(-1) } label: { Image(systemName: "chevron.left").frame(width: 20, height: 26).contentShape(Rectangle()) }
+                        .disabled(state.page == 0 || state.loading).accessibilityLabel("Previous cards")
+                    Text("\(state.page + 1)/\(state.pageCount)").font(.system(size: 11, weight: .medium, design: .rounded))
+                        .monospacedDigit().foregroundStyle(KopiTheme.secondaryText).frame(minWidth: 34)
+                    Button { page(1) } label: { Image(systemName: "chevron.right").frame(width: 20, height: 26).contentShape(Rectangle()) }
+                        .disabled(state.page + 1 >= state.pageCount || state.loading).accessibilityLabel("Next cards")
+                }
             }
             .buttonStyle(.plain)
             .lineLimit(1)
-            .frame(width: 250, height: 28)
+            .frame(width: 290, height: 28)
             .padding(5).background(KopiTheme.surface, in: Capsule())
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
             .shadow(color: .black.opacity(0.1), radius: 10, y: 4)
-            Text(state.selectedItem == nil ? "\(state.trigger.title)  ·  Scroll / ← → older  ·  Esc cancel"
-                 : "\(state.isLatched ? "Click" : "Release") to \(action)  ·  Return confirms  ·  Center cancels")
-                .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+            Text(Self.hint(hasSelection: state.selectedItem != nil, isLatched: state.isLatched, action: action))
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(KopiTheme.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(width: 280)
                 .padding(.horizontal, 12).padding(.vertical, 4)
                 .background(KopiTheme.surface, in: Capsule())
-        }.frame(width: 304)
+        }.frame(width: 330)
+    }
+
+    /// What can be done now. A wheel that was opened from Settings, or that stayed open after
+    /// a tap, has no key to release.
+    static func hint(hasSelection: Bool, isLatched: Bool, action: String) -> String {
+        guard hasSelection else { return "Scroll or ← → for older  ·  P pinned  ·  C collection" }
+        return isLatched ? "Click or press Return to \(action)  ·  Esc cancels" : "Release to \(action)  ·  Center cancels"
+    }
+}
+
+private extension ClipboardItemSummary {
+    var radialColor: ClipboardColor? {
+        guard kind == .text || kind == .richText else { return nil }
+        return ClipboardColor.parse(excerpt)
+    }
+}
+
+/// A copied colour, shown as itself.
+private struct RadialSwatch: View {
+    let color: ClipboardColor
+    let rect: CGRect
+
+    var body: some View {
+        VStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(red: Double(color.red) / 255, green: Double(color.green) / 255, blue: Double(color.blue) / 255).opacity(color.alpha))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.5))
+            Text(color.hexString).font(.system(size: 11, weight: .semibold, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(width: rect.width, height: rect.height)
+        .position(x: rect.midX, y: rect.midY)
+        .frame(width: RadialGeometry.outerRadius * 2, height: RadialGeometry.outerRadius * 2)
     }
 }
 

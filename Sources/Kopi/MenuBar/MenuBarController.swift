@@ -10,12 +10,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let toggle: () -> Void
     private let open: () -> Void
     private let togglePause: () -> Void
+    private let pauseFor: (TimeInterval) -> Void
+    private let queue: PasteQueueModel
+    private let pasteNext: () -> Void
+    private let openRecentlyDeleted: () -> Void
     private let clearHistory: () -> Void
     private let openSettings: () -> Void
     private let quit: () -> Void
 
     private var hotkey: HotkeyDefinition?
     private var isPaused = false
+    private var pausedUntil: Date?
+    private var pasteQueueHotkey: HotkeyDefinition?
     private let tooltipOwner = UUID()
     private var tooltipText = "Kopi — click to show or hide"
     private var tooltipTracking: NSTrackingArea?
@@ -24,6 +30,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         toggle: @escaping () -> Void,
         open: @escaping () -> Void,
         togglePause: @escaping () -> Void,
+        pauseFor: @escaping (TimeInterval) -> Void,
+        queue: PasteQueueModel,
+        pasteNext: @escaping () -> Void,
+        openRecentlyDeleted: @escaping () -> Void,
         clearHistory: @escaping () -> Void,
         openSettings: @escaping () -> Void,
         quit: @escaping () -> Void
@@ -32,6 +42,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.toggle = toggle
         self.open = open
         self.togglePause = togglePause
+        self.pauseFor = pauseFor
+        self.queue = queue
+        self.pasteNext = pasteNext
+        self.openRecentlyDeleted = openRecentlyDeleted
         self.clearHistory = clearHistory
         self.openSettings = openSettings
         self.quit = quit
@@ -60,14 +74,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return rect.contains(NSEvent.mouseLocation)
     }
 
-    func update(captureState: ClipboardCaptureState, hotkey: HotkeyDefinition?) {
-        self.hotkey = hotkey
+    func update(captureState: ClipboardCaptureState, settings: KopiSettings) {
+        hotkey = settings.activeHotkey
+        pasteQueueHotkey = settings.pasteQueueHotkey
         isPaused = captureState == .paused(.captureDisabled)
+        pausedUntil = isPaused ? settings.capturePausedUntil : nil
         statusItem.button?.image = Self.symbol("doc.on.clipboard")
         // A dimmed mark shows at a glance that copies are not being saved.
         statusItem.button?.appearsDisabled = isPaused
         tooltipText = Self.tooltip(for: captureState)
+        if let pausedUntil { tooltipText += " until \(Self.time(pausedUntil))" }
     }
+
+    private static func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 
     // MARK: - Clicking
 
@@ -122,9 +141,38 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let pauseItem = NSMenuItem(title: isPaused ? "Resume Saving Copies" : "Pause Saving Copies", action: #selector(togglePauseSelected), keyEquivalent: "")
-        pauseItem.target = self
-        menu.addItem(pauseItem)
+        if isPaused {
+            let resume = NSMenuItem(title: "Resume Saving Copies", action: #selector(togglePauseSelected), keyEquivalent: "")
+            resume.target = self
+            menu.addItem(resume)
+            if let pausedUntil {
+                let note = NSMenuItem(title: "Paused until \(Self.time(pausedUntil))", action: nil, keyEquivalent: "")
+                note.isEnabled = false
+                menu.addItem(note)
+            }
+        } else {
+            let pauseItem = NSMenuItem(title: "Pause Saving Copies", action: nil, keyEquivalent: "")
+            let durations = NSMenu()
+            durations.autoenablesItems = false
+            for minutes in [5, 15, 60] {
+                let item = NSMenuItem(title: minutes == 60 ? "For 1 Hour" : "For \(minutes) Minutes", action: #selector(pauseForSelected(_:)), keyEquivalent: "")
+                item.tag = minutes
+                item.target = self
+                durations.addItem(item)
+            }
+            durations.addItem(.separator())
+            let open = NSMenuItem(title: "Until I Resume", action: #selector(togglePauseSelected), keyEquivalent: "")
+            open.target = self
+            durations.addItem(open)
+            pauseItem.submenu = durations
+            menu.addItem(pauseItem)
+        }
+
+        addQueueItems(to: menu)
+
+        let deletedItem = NSMenuItem(title: "Recently Deleted…", action: #selector(recentlyDeletedSelected), keyEquivalent: "")
+        deletedItem.target = self
+        menu.addItem(deletedItem)
 
         let clearItem = NSMenuItem(title: "Clear History…", action: #selector(clearHistorySelected), keyEquivalent: "")
         clearItem.target = self
@@ -144,6 +192,29 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
         return menu
+    }
+
+    /// The paste queue, for whoever collects copies without opening the panel.
+    private func addQueueItems(to menu: NSMenu) {
+        menu.addItem(.separator())
+        let waiting = queue.queue.entries.count
+        let collect = NSMenuItem(title: queue.queue.collectsCopies ? "Stop Collecting for the Paste Queue" : "Collect Copies for the Paste Queue",
+                                 action: #selector(collectSelected), keyEquivalent: "")
+        collect.target = self
+        menu.addItem(collect)
+        if waiting > 0 {
+            let next = NSMenuItem(title: "Paste Next (\(waiting) waiting)", action: #selector(pasteNextSelected), keyEquivalent: "")
+            if let pasteQueueHotkey {
+                next.keyEquivalent = pasteQueueHotkey.keyLabel.lowercased()
+                next.keyEquivalentModifierMask = Self.eventModifiers(from: pasteQueueHotkey.modifiers)
+            }
+            next.target = self
+            menu.addItem(next)
+            let clear = NSMenuItem(title: "Empty the Paste Queue", action: #selector(clearQueueSelected), keyEquivalent: "")
+            clear.target = self
+            menu.addItem(clear)
+        }
+        menu.addItem(.separator())
     }
 
     /// The mark in the menu bar.
@@ -187,6 +258,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func openSelected() { open() }
     @objc private func togglePauseSelected() { togglePause() }
+    @objc private func pauseForSelected(_ sender: NSMenuItem) { pauseFor(TimeInterval(sender.tag * 60)) }
+    @objc private func collectSelected() { queue.setCollects(!queue.queue.collectsCopies) }
+    @objc private func pasteNextSelected() { pasteNext() }
+    @objc private func clearQueueSelected() { queue.clear() }
+    @objc private func recentlyDeletedSelected() { openRecentlyDeleted() }
     @objc private func clearHistorySelected() { clearHistory() }
     @objc private func openSettingsSelected() { openSettings() }
     @objc private func quitSelected() { quit() }

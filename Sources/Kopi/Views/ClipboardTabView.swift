@@ -65,7 +65,7 @@ struct ClipboardTabView: View {
             StatePanel(
                 symbol: "magnifyingglass",
                 title: "No matches",
-                message: "No cards match “\(model.queryText)”.",
+                message: "No cards match “\(model.queryText)”. You can also narrow a search with \(SearchSyntax.examples.prefix(3).joined(separator: ", ")) or \(SearchSyntax.examples[3]).",
                 actionTitle: "Clear Search"
             ) {
                 model.queryText = ""
@@ -80,8 +80,16 @@ struct ClipboardTabView: View {
             StatePanel(
                 symbol: "pin",
                 title: "No pinned cards",
-                message: "Pin a card with ⌘P to keep it here, out of the reach of retention and Clear History."
-            )
+                message: "Pin a card with ⌘P to keep it here, out of the reach of retention and Clear History.",
+                actionTitle: "Show All Cards"
+            ) { model.setSource(nil) }
+        } else if scope == .collection, let folder = model.selectedFolder {
+            StatePanel(
+                symbol: folder.symbol,
+                title: "\(folder.name) is empty",
+                message: "Drop something here, or choose Move to Folder in the menu of a card.",
+                actionTitle: "New Item"
+            ) { model.addItem() }
         } else if scope == .collection {
             StatePanel(
                 symbol: "tray.full",
@@ -95,7 +103,11 @@ struct ClipboardTabView: View {
             StatePanel(
                 symbol: "doc.on.clipboard",
                 title: "No clipboard cards yet",
-                message: "Copy something and it appears here, ready to paste again."
+                message: model.captureState == .paused(.captureDisabled)
+                    ? "Saving copies is paused, so nothing you copy appears here."
+                    : "Copy something and it appears here, ready to paste again.",
+                actionTitle: model.captureState == .paused(.captureDisabled) ? "Resume Saving Copies" : nil,
+                action: model.captureState == .paused(.captureDisabled) ? { model.settings.update { $0.resumeCapture() } } : nil
             )
         }
     }
@@ -116,6 +128,8 @@ struct ClipboardTabView: View {
                                 previews: model.previews,
                                 commands: commands,
                                 isSelected: model.selection == item.id,
+                                isMarked: model.marks.contains(item.id),
+                                folder: model.folder(of: item),
                                 isExpanded: model.isExpanded(item.id),
                                 isBusy: model.isBusy(item.id),
                                 copyToken: model.copyMark.flatMap { $0.itemID == item.id ? $0.token : nil } ?? 0,
@@ -186,6 +200,9 @@ struct ClipboardCardView: View, Equatable {
     private let previewID: ObjectIdentifier
     let commands: PanelCommands
     let isSelected: Bool
+    /// One of several cards chosen to be handled together.
+    let isMarked: Bool
+    let folder: ClipFolder?
     let isExpanded: Bool
     let isBusy: Bool
     /// Not zero for a moment after the card was copied.
@@ -208,6 +225,8 @@ struct ClipboardCardView: View, Equatable {
         previews: PreviewStore,
         commands: PanelCommands,
         isSelected: Bool,
+        isMarked: Bool = false,
+        folder: ClipFolder? = nil,
         isExpanded: Bool,
         isBusy: Bool,
         copyToken: Int = 0,
@@ -225,6 +244,8 @@ struct ClipboardCardView: View, Equatable {
         self.previewID = ObjectIdentifier(preview)
         self.commands = commands
         self.isSelected = isSelected
+        self.isMarked = isMarked
+        self.folder = folder
         self.isExpanded = isExpanded
         self.isBusy = isBusy
         self.copyToken = copyToken
@@ -238,7 +259,7 @@ struct ClipboardCardView: View, Equatable {
         left.item == right.item && left.position == right.position && left.isSelected == right.isSelected
             && left.isExpanded == right.isExpanded && left.isBusy == right.isBusy && left.timestamp == right.timestamp && left.shortTime == right.shortTime
             && left.previewID == right.previewID && left.copyToken == right.copyToken && left.width == right.width
-            && left.searchText == right.searchText
+            && left.searchText == right.searchText && left.isMarked == right.isMarked && left.folder == right.folder
     }
 
     private var isHovering: Bool { hover.value }
@@ -276,12 +297,13 @@ struct ClipboardCardView: View, Equatable {
     /// pinning to protect it from.
     private var cardContent: some View {
         draggableCard
-            .onTapGesture { copy() }
+            .onTapGesture { click() }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(accessibilityLabel)
-            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-            .accessibilityAction(.default) { copy() }
+            .accessibilityAddTraits(isSelected || isMarked ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityAction(.default) { choose() }
             .accessibilityAction(named: "Copy") { commands.copy(item.id) }
+            .accessibilityAction(named: isMarked ? "Remove From Selection" : "Add to Selection") { model.toggleMark(item.id) }
             .accessibilityAction(named: isExpanded ? "Collapse" : "Expand") { toggleExpansion() }
             .accessibilityAction(named: "Edit") { Task { await model.beginEditing(item.id) } }
             .accessibilityAction(named: "Delete") { Task { await model.delete(item.id) } }
@@ -294,7 +316,17 @@ struct ClipboardCardView: View, Equatable {
 
     private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
-            content
+            VStack(alignment: .leading, spacing: 0) {
+                if let title {
+                    Text(title, matching: searchText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, KopiTheme.cardPadding)
+                        .padding(.top, Self.markHeight)
+                }
+                content
+            }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .frame(height: cardHeight - KopiTheme.cardFooterHeight, alignment: .topLeading)
                 .modifier(CardContentClip(reachesEdge: item.kind == .image && !isExpanded))
@@ -350,19 +382,29 @@ struct ClipboardCardView: View, Equatable {
         } else {
             CardPreviewBody(item: item, previews: previews, searchText: searchText)
                 .padding(.horizontal, item.kind == .image ? 0 : KopiTheme.cardPadding)
-                .padding(.top, item.kind == .image ? 0 : 32)
+                .padding(.top, item.kind == .image ? 0 : (title == nil ? Self.markHeight : 5))
         }
     }
 
+    /// Room for the marks along the top edge.
+    private static let markHeight: CGFloat = 32
+
+    /// The name the user gave the card, where it is read first. A picture reaches the edge and
+    /// names itself below.
+    private var title: String? {
+        guard item.kind != .image, !isExpanded, let label = item.label, !label.isEmpty else { return nil }
+        return label
+    }
+
     private var surface: Color {
-        if isSelected { return KopiTheme.selectedCardSurface }
+        if isSelected || isMarked { return KopiTheme.selectedCardSurface }
         return isHovering ? KopiTheme.hoverCardSurface : KopiTheme.cardSurface
     }
 
     private var ring: some View {
         shape.strokeBorder(
-            KopiTheme.cardBorder(isSelected: isSelected, isHovering: isHovering, contrast: contrast),
-            lineWidth: isSelected ? 2 : 1
+            KopiTheme.cardBorder(isSelected: isSelected || isMarked, isHovering: isHovering, contrast: contrast),
+            lineWidth: isSelected || isMarked ? 2 : 1
         ).transaction { $0.animation = nil }
     }
 
@@ -386,12 +428,15 @@ struct ClipboardCardView: View, Equatable {
         }
     }
 
-    /// The same always-visible maximise control as Notes, alongside quick paste.
+    /// The maximise control, once the card is pointed at or selected, alongside quick paste.
+    /// Everywhere else it would only be one more thing to look past.
     private var cornerControls: some View {
         HStack(spacing: 4) {
-            expandButton
+            if controls.areLive || isSelected { expandButton.transition(.opacity) }
             cornerBadge
         }
+        // As high as the maximise control, so nothing moves when that appears.
+        .frame(height: 22)
         .padding(6)
         .animation(KopiMotion.animation(KopiMotion.hover, reduceMotion: reduceMotion), value: isHovering)
         .animation(KopiMotion.animation(KopiMotion.indicator, reduceMotion: reduceMotion), value: copyToken != 0)
@@ -405,7 +450,12 @@ struct ClipboardCardView: View, Equatable {
 
     @ViewBuilder
     private var cornerBadge: some View {
-        if isBusy {
+        if isMarked {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(KopiTheme.onAccent, KopiTheme.accent)
+                .accessibilityLabel("Chosen")
+        } else if isBusy {
             ProgressView()
                 .controlSize(.mini)
                 .padding(4)
@@ -431,8 +481,8 @@ struct ClipboardCardView: View, Equatable {
             }
             if item.isEdited {
                 Image(systemName: "pencil")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(KopiTheme.secondaryText)
             }
         }
         .padding(8)
@@ -444,13 +494,15 @@ struct ClipboardCardView: View, Equatable {
     /// there. The name gives way first: a time cut in half says nothing.
     private var metaRow: some View {
         HStack(spacing: 6) {
-            if let icon = AppIcons.icon(for: item.sourceApp?.bundleIdentifier) {
+            if let folder {
+                Image(systemName: folder.symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(folder.tint.color)
+            } else if let icon = AppIcons.icon(for: item.sourceApp?.bundleIdentifier) {
                 Image(decorative: icon, scale: 2)
             }
             if let source = metaText {
                 Text(source)
                     .truncationMode(.tail)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(folder?.tint.color ?? KopiTheme.secondaryText)
             }
             Spacer(minLength: 4)
             if controls.areLive {
@@ -463,14 +515,14 @@ struct ClipboardCardView: View, Equatable {
                         .accessibilityHidden(true)
                 }
                 Text(shortTime)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10.5, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KopiTheme.secondaryText)
                     .fixedSize()
             }
             CardActionsMenu(isLive: controls.areLive) { menu }
         }
-        .font(.system(size: 10, weight: .medium))
+        .font(.system(size: 10.5, weight: .medium))
         .lineLimit(1)
     }
 
@@ -487,7 +539,8 @@ struct ClipboardCardView: View, Equatable {
     }
 
     private var metaText: String? {
-        if let label = item.label, !label.isEmpty { return label }
+        if title == nil, let label = item.label, !label.isEmpty { return label }
+        if let folder { return folder.name }
         if let source = item.sourceApp?.kopiDisplayName { return source }
         if item.kind == .files, item.fileCount > 1 { return "\(item.fileCount) items" }
         return nil
@@ -506,12 +559,22 @@ struct ClipboardCardView: View, Equatable {
                 Button("Open Link", systemImage: "safari") { commands.open(item.id) }
             }
             Menu("Copy As") {
+                Button("Formatted Text From Markdown") { Task { await model.copyRenderedMarkdown(item.id) } }
+                Divider()
                 ForEach(TextTransform.allCases) { transform in
                     Button(transform.displayName) { Task { await model.copyPlainText(item.id, transform: transform) } }
                 }
             }
+            if item.excerpt.contains("{{") {
+                Button("Fill In and Copy…", systemImage: "text.badge.plus") { Task { await model.fillTemplate(item.id) } }
+            }
         case .image:
             Button("Copy Text in Image", systemImage: "text.viewfinder") { Task { await model.copyTextInImage(item.id) } }
+            Menu("Copy As") {
+                ForEach(ImageConversion.allCases) { conversion in
+                    Button(conversion.displayName) { Task { await model.copyImage(item.id, as: conversion) } }
+                }
+            }
         case .files:
             Button("Copy Path") { Task { await model.copyPlainText(item.id) } }
             Button("Open", systemImage: "arrow.up.forward.app") { commands.open(item.id) }
@@ -521,10 +584,15 @@ struct ClipboardCardView: View, Equatable {
             Button("Copy as HEX") { Task { await model.copyColorValue(color.hexString) } }
             Button("Copy as RGB") { Task { await model.copyColorValue(color.rgbString) } }
         }
+        Button("Add to Paste Queue", systemImage: "list.number") { model.queueForPasting([item.id]) }
+        Divider()
         Button("Edit…", systemImage: "pencil") { Task { await model.beginEditing(item.id) } }
         if !item.isCollection {
             Button(item.isPinned ? "Unpin" : "Pin") { Task { await model.togglePin(item.id) } }
         }
+        FolderMenu(model: model, itemIDs: [item.id], current: item.isCollection ? item.folderID : nil, isCollected: item.isCollection)
+        Button("Export…", systemImage: "square.and.arrow.up") { model.exportCards([item.id]) }
+        Button(isMarked ? "Remove From Selection" : "Select") { model.toggleMark(item.id) }
         Divider()
         Button("Delete", systemImage: "trash", role: .destructive) { Task { await model.delete(item.id) } }
     }
@@ -536,11 +604,20 @@ struct ClipboardCardView: View, Equatable {
         return ClipboardColor.parse(item.excerpt)
     }
 
-    /// A click copies the card through the same path as ⌘C, moves the selection to it
-    /// so Return copies the card just copied, and leaves the panel open for the next one.
-    private func copy() {
+    /// ⌘ and ⇧ choose several cards, and so does a plain click while some are chosen. Any other
+    /// click takes the card.
+    private func click() {
+        let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+        if modifiers.contains(.shift) { model.extendMarks(to: item.id) }
+        else if modifiers.contains(.command) || !model.marks.isEmpty { model.toggleMark(item.id) }
+        else { choose() }
+    }
+
+    /// Copies the card and moves the selection to it, so Return takes the same card again. The
+    /// panel stays open for the next one, unless cards are pasted directly.
+    private func choose() {
         model.selectForPaste(item.id)
-        commands.copy(item.id)
+        commands.choose(item.id)
     }
 
     private func toggleExpansion() {
@@ -558,7 +635,7 @@ struct ClipboardCardView: View, Equatable {
         }
         parts.append(timestamp)
         if item.isPinned { parts.append("pinned") }
-        if item.isCollection { parts.append("collected") }
+        if item.isCollection { parts.append(folder.map { "in folder \($0.name)" } ?? "collected") }
         if isExpanded { parts.append("expanded") }
         return parts.joined(separator: ", ")
     }

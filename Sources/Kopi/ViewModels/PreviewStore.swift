@@ -158,6 +158,21 @@ final class PreviewStore {
         order.append(itemID)
     }
 
+    /// Lets go of everything no card on screen is showing.
+    func releaseUnused() {
+        for (itemID, entry) in entries { evicted[itemID] = WeakEntry(entry: entry) }
+        entries = [:]
+        order = []
+        evicted = evicted.filter { $0.value.entry != nil }
+        // What a card still holds stays complete, and is found again by its next look-up.
+        for (itemID, held) in evicted {
+            guard let entry = held.entry, entry.payload != nil else { continue }
+            entries[itemID] = entry
+            order.append(itemID)
+            evicted[itemID] = nil
+        }
+    }
+
     private func trim() {
         while entries.count > entryLimit || cachedByteCount > byteLimit {
             guard let oldest = order.first else { break }

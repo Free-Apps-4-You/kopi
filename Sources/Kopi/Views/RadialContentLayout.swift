@@ -105,7 +105,7 @@ struct RadialTextFlow {
 
     static func lines(_ text: String, layout: RadialContentLayout, color: NSColor) -> [Line] {
         let normalized = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor

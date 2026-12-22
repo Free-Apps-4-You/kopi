@@ -15,6 +15,9 @@ enum HistoryStoreSchema {
             try refoldSearchText(db)
             try db.execute(sql: schemaV3)
         }
+        migrator.registerMigration("v4") { db in
+            try db.execute(sql: schemaV4)
+        }
         try migrator.migrate(writer)
     }
 
@@ -113,6 +116,54 @@ enum HistoryStoreSchema {
     CREATE INDEX clip_item_kind ON clip_item(kind, is_collection, last_copied_at DESC);
     CREATE INDEX clip_item_source_app ON clip_item(source_app_bundle_id, source_app_name);
     CREATE INDEX clip_asset_path ON clip_asset(relative_path);
+    """
+
+    /// - `clip_item_source`: every application a card was copied from. The card itself names
+    ///   the last one; filtering by any of them finds it.
+    /// - `clip_folder`: named folders of the collection.
+    /// - `recognized_text`: what was read in an image, `NULL` until somebody looked.
+    /// - `clip_trash`: deleted cards that can still be brought back. They are kept apart from
+    ///   the cards, so no other question has to know about them, and hold on to their files
+    ///   through `clip_trash_asset`.
+    private static let schemaV4 = """
+    CREATE TABLE clip_item_source(
+        item_id TEXT NOT NULL REFERENCES clip_item(id) ON DELETE CASCADE,
+        bundle_id TEXT NOT NULL,
+        name TEXT,
+        last_copied_at REAL NOT NULL,
+        PRIMARY KEY (item_id, bundle_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX clip_item_source_bundle ON clip_item_source(bundle_id, name);
+    INSERT INTO clip_item_source(item_id, bundle_id, name, last_copied_at)
+        SELECT id, source_app_bundle_id, source_app_name, last_copied_at FROM clip_item
+        WHERE source_app_bundle_id IS NOT NULL AND source_app_bundle_id != '';
+
+    CREATE TABLE clip_folder(
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        position INTEGER NOT NULL
+    );
+    ALTER TABLE clip_item ADD COLUMN folder_id TEXT REFERENCES clip_folder(id) ON DELETE SET NULL;
+    CREATE INDEX clip_item_folder ON clip_item(folder_id, last_copied_at DESC) WHERE folder_id IS NOT NULL;
+
+    ALTER TABLE clip_item ADD COLUMN recognized_text TEXT;
+    CREATE INDEX clip_item_unread_image ON clip_item(last_copied_at DESC) WHERE kind = 'image' AND recognized_text IS NULL;
+
+    CREATE TABLE clip_trash(
+        item_id TEXT PRIMARY KEY NOT NULL,
+        deleted_at REAL NOT NULL,
+        summary BLOB NOT NULL,
+        content BLOB NOT NULL
+    );
+    CREATE INDEX clip_trash_deleted ON clip_trash(deleted_at DESC);
+    CREATE TABLE clip_trash_asset(
+        item_id TEXT NOT NULL REFERENCES clip_trash(item_id) ON DELETE CASCADE,
+        asset_id TEXT NOT NULL REFERENCES clip_asset(id),
+        PRIMARY KEY (item_id, asset_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX clip_trash_asset_asset ON clip_trash_asset(asset_id);
     """
 
     /// Stored search text follows the folding rules of ``ClipboardSearchText``, so cards
