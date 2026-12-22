@@ -117,7 +117,7 @@
 <!-- ------------------------------------------------------------- strip -->
 <section class="strip">
   <div class="shell strip__inner">
-    <div class="strip__item"><strong>0.6.0</strong><span>Current release</span></div>
+    <div class="strip__item"><strong>0.7.0</strong><span>Current release</span></div>
     <div class="strip__item"><strong>Swift 6</strong><span>SwiftUI &amp; AppKit</span></div>
     <div class="strip__item"><strong>SQLite</strong><span>Local storage, WAL + FTS5</span></div>
     <div class="strip__item"><strong>100%</strong><span>Local — no server involved</span></div>
@@ -153,19 +153,19 @@
       <article class="card reveal" data-reveal>
         <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v3M21 12h-3M12 21v-3M3 12h3"/></svg></span>
         <h3>A clipboard at your pointer</h3>
-        <p>Hold <kbd>⌥</kbd><kbd>Space</kbd> and a radial wheel opens under your cursor. Move toward a slice, release, and the card is copied.</p>
+        <p>Hold <kbd>⌥</kbd><kbd>Space</kbd> and a radial wheel opens under your cursor. Move toward a slice, release, and the card is copied. Pinned and collected cards are one key away.</p>
       </article>
 
       <article class="card reveal" data-reveal>
         <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
         <h3>Find that copy</h3>
-        <p>Search text, links, images and files — including URL fragments and code snippets — or filter the history by the app each copy came from.</p>
+        <p>Search text, links, files and even the words inside screenshots, which are read on your Mac. Narrow it down with <kbd>app:Safari</kbd> or <kbd>type:image</kbd>.</p>
       </article>
 
       <article class="card reveal" data-reveal>
         <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.8V4h6v6.8l3 4.2H6l3-4.2Z"/></svg></span>
         <h3>Save your favourites</h3>
-        <p>Pin the clips you reach for daily, and keep reusable snippets on the Collection shelf where retention and Clear History leave them alone.</p>
+        <p>Pin the clips you reach for daily, and sort reusable snippets into folders on the Collection shelf, where retention and Clear History leave them alone. Snippets with blanks such as <kbd>{{name}}</kbd> ask before they are copied.</p>
       </article>
 
       <article class="card reveal" data-reveal>
@@ -189,7 +189,25 @@
       <article class="card reveal" data-reveal>
         <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.5 3.2 8.3 8 9 4.8-.7 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg></span>
         <h3>You stay in control</h3>
-        <p>Excluded applications, a pause switch, adjustable retention and a local-only history. Nothing is uploaded, and there is no account to create.</p>
+        <p>Excluded applications, a timed pause, a storage limit, adjustable retention and a local-only history. Nothing is uploaded, and there is no account to create.</p>
+      </article>
+
+      <article class="card reveal" data-reveal>
+        <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h10M10 12h10M10 18h10"/><path d="M4 5.5 5.5 4.5V8M4 12h2M4 18h2"/></svg></span>
+        <h3>Paste one after another</h3>
+        <p>Line up several cards, or collect copies as you go, and paste them in turn with <kbd>⌃</kbd><kbd>⌥</kbd><kbd>V</kbd>.</p>
+      </article>
+
+      <article class="card reveal" data-reveal>
+        <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="13" height="13" rx="2.5"/><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3H18.5A2.5 2.5 0 0 1 21 5.5v8a2.5 2.5 0 0 1-2.5 2.5H16"/><path d="m6.5 13.5 2 2 4-4"/></svg></span>
+        <h3>Handle several at once</h3>
+        <p>Choose cards with <kbd>⌘</kbd>-click to copy, pin, move, compare or export them together.</p>
+      </article>
+
+      <article class="card reveal" data-reveal>
+        <span class="card__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></span>
+        <h3>Change your mind</h3>
+        <p>Undo a deletion with <kbd>⌘</kbd><kbd>Z</kbd>, or bring a card back later from Recently Deleted.</p>
       </article>
     </div>
   </div>
@@ -274,7 +292,7 @@
 
       <figure class="shot reveal" data-reveal data-caption="Settings: opening behaviour, the radial picker, retention, privacy and exclusions.">
         <button class="shot__btn" type="button" aria-label="Enlarge: Settings">
-          <img src="assets/images/settings.png" width="760" height="560" alt="The Kopi Settings window with the Opening tab, showing radial clipboard options, hover-to-reveal settings and the animation speed picker.">
+          <img src="assets/images/settings.png" width="760" height="560" alt="The Kopi Settings window with the Opening tab, showing hover-to-reveal settings, what choosing a card does, and radial clipboard options.">
         </button>
         <figcaption><strong>Settings</strong><span>Every preference, one window.</span></figcaption>
       </figure>
@@ -288,7 +306,7 @@
 
       <figure class="shot reveal" data-reveal data-caption="The Collection shelf keeps reusable snippets out of reach of retention.">
         <button class="shot__btn" type="button" aria-label="Enlarge: Collection">
-          <img src="assets/images/panel-collection.png" width="924" height="604" alt="The Collection shelf with a collected snippet on it.">
+          <img src="assets/images/panel-collection.png" width="924" height="604" alt="The Collection shelf with snippets sorted into the folders Snippets and Work.">
         </button>
         <figcaption><strong>Collection</strong><span>Snippets you keep for good.</span></figcaption>
       </figure>
@@ -352,7 +370,7 @@
       <ul class="ticks" role="list">
         <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> History stored locally, always</li>
         <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Exclude applications you never want to record</li>
-        <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Pause saving copies with one switch</li>
+        <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Pause saving copies for five minutes, an hour or until you resume</li>
         <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Retention from this session to 90 days or forever</li>
         <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Passwords encrypted, behind macOS authentication</li>
         <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg> Apple Notes stays read-only and untouched</li>
@@ -392,7 +410,7 @@
       </details>
       <details class="faq__item reveal" data-reveal>
         <summary>Will it paste automatically?</summary>
-        <p>No. Kopi copies the card you choose and lets you paste where you want. Nothing is typed into another application on your behalf, which is why the radial wheel releases into a copy rather than a paste.</p>
+        <p>Only if you ask it to. Kopi copies the card you choose and lets you paste where you want. If you prefer, switch on pasting in <strong>Settings → Opening</strong>; macOS then asks for your permission, and you can take it back at any time.</p>
       </details>
       <details class="faq__item reveal" data-reveal>
         <summary>Is it really free?</summary>
