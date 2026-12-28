@@ -53,7 +53,8 @@ jobs:
             swift test --no-parallel \
               --skip panelBackgroundDoesNotDependOnBackdropCompositing \
               --skip 'FocusedSurfacesTests/(radialPicker|panel|sheets)\(' \
-              --skip 'ReviewEditorLoopFeatureUITests/longTexts\('
+              --skip 'ReviewEditorLoopFeatureUITests/longTexts\(' \
+              --skip '(ReviewWindow|AroundACopy)FeatureUITests/wheel'
           else
             swift test --no-parallel
           fi

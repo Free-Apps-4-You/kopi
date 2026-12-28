@@ -74,9 +74,10 @@ Use the tag annotation for the app's release notes. The workflow adds a processo
 selection table and descriptive labels to the downloads automatically.
 
 The tests that really draw, the offscreen panel pixel snapshot, the surfaces that
-move in depth and the editor on a long text, run on Apple Silicon. They are excluded
-on the Intel CI virtual machine because its virtual Metal device aborts when it has to
-draw; all other tests and the packaged executable self-check run on both.
+move in depth, the radial wheel and the editor on a long text, run on Apple Silicon.
+They are excluded on the Intel CI virtual machine because its virtual Metal device
+aborts when it has to draw; all other tests and the packaged executable self-check run
+on both.
 Radial geometry tests check the drawn contours with Core Graphics, which avoids
 SwiftUI `Path.contains` misclassifying the center during scaling on Intel.
 
