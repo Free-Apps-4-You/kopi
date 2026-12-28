@@ -320,6 +320,23 @@ struct StatePanel: View {
     }
 }
 
+extension View {
+    /// Gives the keyboard to a field of a form that has just come up.
+    ///
+    /// SwiftUI drops this without a word as long as the field is not in its window, which can take a few
+    /// turns on a busy Mac. Whatever was typed into the form went to the search field behind it then. So
+    /// the field is offered until one of them has the keyboard.
+    func startsTyping<Field: Hashable>(in field: Field?, _ focus: FocusState<Field?>.Binding) -> some View {
+        task {
+            for _ in 0..<60 {
+                guard let field, focus.wrappedValue == nil, !Task.isCancelled else { return }
+                focus.wrappedValue = field
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+}
+
 /// Search field beneath the tabs, scoped to the selected tab.
 struct PanelSearchField: View {
     @Binding var text: String

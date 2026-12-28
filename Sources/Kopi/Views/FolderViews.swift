@@ -106,7 +106,8 @@ struct FolderEditorView: View {
     @ObservedObject var model: PanelViewModel
     /// Handed over, so it is still there while the closed editor is on its way out.
     let draft: FolderDraft
-    @FocusState private var nameIsFocused: Bool
+    @FocusState private var focusedField: Field?
+    private enum Field: Hashable { case name }
 
     private var folder: Binding<ClipFolder> {
         Binding(get: { model.folderDraft?.folder ?? draft.folder }, set: { model.folderDraft?.folder = $0 })
@@ -118,10 +119,10 @@ struct FolderEditorView: View {
                 Text(draft.isNew ? "New Folder" : "Edit Folder").font(.system(size: 15, weight: .semibold))
                 TextField("Name", text: folder.name)
                     .textFieldStyle(.plain).font(.system(size: 13))
-                    .focused($nameIsFocused)
+                    .focused($focusedField, equals: .name)
                     .onSubmit { Task { await model.saveFolder() } }
                     .padding(.horizontal, 11).padding(.vertical, 9)
-                    .kopiInputSurface(isFocused: nameIsFocused)
+                    .kopiInputSurface(isFocused: focusedField == .name)
                     .accessibilityLabel("Folder name")
                 HStack(spacing: 8) {
                     ForEach(ClipFolder.Tint.allCases) { tint in
@@ -169,7 +170,7 @@ struct FolderEditorView: View {
                 }
             }
         }
-        .onAppear { nameIsFocused = true }
+        .startsTyping(in: .name, $focusedField)
     }
 }
 

@@ -14,7 +14,7 @@ struct ClipboardEditorView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable { case text, url, label }
+    private enum Field: Hashable { case url, label }
 
     var body: some View {
         Group {
@@ -40,14 +40,8 @@ struct ClipboardEditorView: View {
                 .padding(.horizontal, 40)
                 .padding(.vertical, 12)
             }
-            .onAppear {
-                switch editor.kind {
-                case .text: focusedField = .text
-                case .link: focusedField = .url
-                case .labelOnly: focusedField = .label
-                case .richText: break // The AppKit host focuses its text view.
-                }
-            }
+            // The views for longer text take the keyboard themselves.
+            .startsTyping(in: editor.kind == .link ? .url : editor.kind == .labelOnly ? .label : nil, $focusedField)
         }
     }
 

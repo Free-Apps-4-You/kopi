@@ -204,8 +204,7 @@ private struct PasswordComposerForm: View {
                 }.frame(width: 380)
             }
         }
-        // Next turn, when the fields are in the window. The search field has the keyboard until then.
-        .onAppear { DispatchQueue.main.async { focusedField = .title } }
+        .startsTyping(in: .title, $focusedField)
     }
     private func field(_ key: WritableKeyPath<PasswordsViewModel.Draft, String>) -> Binding<String> {
         Binding(get: { model.draft?[keyPath: key] ?? "" }, set: { model.draft?[keyPath: key] = $0 })

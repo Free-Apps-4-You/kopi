@@ -142,12 +142,16 @@ struct AroundACopyFeatureUITests {
         let card = try await rig.store.insert(textInsertion("card")).itemID
         try await listening { said in
             try await rig.open()
+            var isBack = false
+            rig.onceItCloses {
+                // A click on what is left of the panel does not take the keyboard away again.
+                #expect(rig.controller.panel?.canBecomeKey == false && !rig.isKey)
+                rig.controller.toggle()
+                isBack = true
+            }
             rig.controller.choose(card)
-            try await rig.wait { rig.controller.isClosing }
-            // A click on what is left of the panel does not take the keyboard away again.
-            #expect(rig.controller.panel?.canBecomeKey == false)
-            rig.controller.toggle()
-            try await rig.wait { rig.controller.isVisible && !rig.controller.isOpening }
+            try await rig.wait { isBack && rig.controller.isVisible && !rig.controller.isOpening }
+            #expect(isBack)
             try await Task.sleep(for: .milliseconds(250))
             #expect(rig.controller.isVisible && rig.isKey && rig.copied == "card")
             try await rig.close()
@@ -347,7 +351,8 @@ struct AroundACopyFeatureUITests {
             }
             if ending == nil {
                 // Held for longer than the panel needs to go, it can be seen no more, and waits for the end of the key.
-                try await Task.sleep(for: .milliseconds(350))
+                try await rig.wait { rig.controller.panel?.alphaValue == 0 }
+                try await Task.sleep(for: .milliseconds(100))
                 #expect(rig.isKey && rig.controller.isClosing && rig.controller.panel?.alphaValue == 0 && !rig.controller.isVisible)
                 rig.controller.panel?.sendEvent(rig.key(code, type: .keyUp))
             }

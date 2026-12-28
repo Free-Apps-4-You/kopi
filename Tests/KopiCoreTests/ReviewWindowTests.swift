@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import Testing
 
@@ -59,6 +60,20 @@ final class OffstagePanel: KopiPanel {
 
     func wait(_ done: () -> Bool) async throws { for _ in 0..<600 where !done() { try await Task.sleep(for: .milliseconds(4)) } }
     var isKey: Bool { controller.panel?.isKeyWindow == true }
+
+    /// Does something once, just when the panel has begun to fold away. That lasts for a moment only, which
+    /// a test that waits for it can miss on a slow machine.
+    func onceItCloses(_ action: @escaping @MainActor () -> Void) {
+        // Closing resets this among other things, and the next turn of the main thread comes long before its end.
+        closing = panel.$expandedItemID.dropFirst().sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.controller.isClosing else { return }
+                self.closing = nil
+                DispatchQueue.main.async(execute: action)
+            }
+        }
+    }
+    private var closing: AnyCancellable?
     func open() async throws {
         controller.open()
         // Passwords and notes are not a page of cards.
@@ -93,10 +108,14 @@ struct ReviewWindowFeatureUITests {
         let rig = try await Rig { $0.pastesDirectly = true }
         let id = try await rig.store.insert(textInsertion("card")).itemID
         try await rig.open()
+        var isBack = false
+        rig.onceItCloses {
+            rig.controller.toggle()
+            isBack = true
+        }
         rig.controller.choose(id)
-        try await rig.wait { rig.controller.isClosing }
-        rig.controller.toggle()
-        try await rig.wait { rig.controller.isVisible && !rig.controller.isOpening }
+        try await rig.wait { isBack && rig.controller.isVisible && !rig.controller.isOpening }
+        #expect(isBack)
         try await rig.close()
         try await Task.sleep(for: .milliseconds(120))
         #expect(rig.pastes == 0 && rig.copied == "card")
@@ -112,8 +131,7 @@ struct ReviewWindowFeatureUITests {
         let rig = try await Rig { $0.pastesDirectly = true }
         let first = try await rig.store.insert(textInsertion("first")).itemID, second = try await rig.store.insert(textInsertion("second")).itemID
         try await rig.open()
-        rig.controller.choose(first)
-        try await rig.wait { rig.controller.isClosing }
+        rig.onceItCloses { rig.controller.choose(first) }
         rig.controller.choose(first)
         try await rig.wait { rig.pastes > 0 }
         try await Task.sleep(for: .milliseconds(150))
@@ -177,6 +195,7 @@ struct ReviewWindowFeatureUITests {
             _ = rig.controller.handleKeyDown(rig.key(49, " ", repeats: index > 0))
             try await Task.sleep(for: .milliseconds(15))
         }
+        try await rig.wait { !changes.isEmpty }
         #expect(changes == [true])
         withExtendedLifetime(subscription) {}
         rig.panel.closePreview()

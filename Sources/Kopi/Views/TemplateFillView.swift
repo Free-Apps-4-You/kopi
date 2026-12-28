@@ -47,7 +47,7 @@ struct TemplateFillView: View {
                 }
             }
         }
-        .onAppear { focusedField = draft.template.fields.first?.id }
+        .startsTyping(in: draft.template.fields.first?.id, $focusedField)
         // Still open from the last time, with what was filled in already.
         .onChange(of: model.revealToken) { focusedField = draft.template.fields.first { (draft.values[$0.name] ?? "").isEmpty }?.id ?? draft.template.fields.first?.id }
     }
