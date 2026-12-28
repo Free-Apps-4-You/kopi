@@ -46,6 +46,16 @@ public struct PasteQueue: Sendable, Hashable {
 
     public mutating func remove(_ entryID: UUID) { entries.removeAll { $0.id == entryID } }
 
+    /// Moves an entry towards the front, for a negative number of places, or the end.
+    public mutating func move(_ entryID: UUID, by places: Int) {
+        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        let entry = entries.remove(at: index)
+        entries.insert(entry, at: min(max(index + places, 0), entries.count))
+    }
+
+    /// The card copied last first, which is the order things are often needed in.
+    public mutating func reverse() { entries.reverse() }
+
     /// A deleted card cannot be pasted any more.
     public mutating func removeCards(_ itemIDs: Set<ClipboardItemID>) { entries.removeAll { itemIDs.contains($0.itemID) } }
 

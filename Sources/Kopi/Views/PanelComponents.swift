@@ -406,15 +406,21 @@ struct PanelSearchInput: NSViewRepresentable {
         field.font = .systemFont(ofSize: 12)
         field.textColor = .labelColor
         field.delegate = context.coordinator
+        context.coordinator.follow(field)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setAccessibilityLabel(prompt)
         return field
     }
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
-        if field.stringValue != text { field.stringValue = text }
-        field.placeholderString = prompt
-        field.setAccessibilityLabel(prompt)
+        // Letters that are still being put together, as in Japanese or with an accent typed before
+        // its letter, are not in `text` yet. Setting the field to that would end the composition.
+        let isComposing = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        if !isComposing, field.stringValue != text { field.stringValue = text }
+        if field.placeholderString != prompt {
+            field.placeholderString = prompt
+            field.setAccessibilityLabel(prompt)
+        }
         guard context.coordinator.focusRequest != focusRequest else { return }
         context.coordinator.focusRequest = focusRequest
         DispatchQueue.main.async { [weak field] in
@@ -425,7 +431,15 @@ struct PanelSearchInput: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PanelSearchInput
         var focusRequest = -1
+        private var undoObserver: UndoObserver?
         init(parent: PanelSearchInput) { self.parent = parent }
+
+        /// What ⌘Z does to the words has to reach the search as well.
+        func follow(_ field: NSTextField) {
+            undoObserver = UndoObserver(undoManager: { [weak field] in (field?.currentEditor() as? NSTextView)?.undoManager }) { [weak self, weak field] in
+                if let editor = field?.currentEditor(), self?.parent.text != editor.string { self?.parent.text = editor.string }
+            }
+        }
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             parent.text = field.stringValue
@@ -440,7 +454,9 @@ struct PanelStatusBar: View {
     let hints: PanelHints
     let status: PanelViewModel.StatusMessage?
     let captureState: ClipboardCaptureState
+    var captureFailure: String?
     var queue: PasteQueueModel?
+    var openQueue: () -> Void = {}
     var onUndo: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -448,7 +464,7 @@ struct PanelStatusBar: View {
         HStack(spacing: 10) {
             captureIndicator
             Spacer(minLength: 8)
-            if let queue { PasteQueueBadge(model: queue) }
+            if let queue { PasteQueueBadge(model: queue, open: openQueue) }
             if let status {
                 statusLabel(status)
                     .layoutPriority(1)
@@ -488,6 +504,11 @@ struct PanelStatusBar: View {
             Label(block.displayName, systemImage: "exclamationmark.triangle").kopiTooltip(block.displayName)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.orange)
+        } else if let captureFailure {
+            Label("The last copy could not be saved", systemImage: "exclamationmark.triangle").kopiTooltip(captureFailure)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.orange)
+                .accessibilityHint(captureFailure)
         } else if case .paused(let reason) = captureState {
             Label(reason.displayName, systemImage: "pause.circle")
                 .kopiTooltip(reason == .captureDisabled ? "Resume saving copies from the menu bar or in Settings → History" : "Capture paused during sleep")

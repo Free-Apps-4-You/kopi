@@ -495,8 +495,9 @@ struct AppRegressionTests {
         let provider = CardDrag.provider(for: fixture.panel.dragSource(for: item))
         let completed = DispatchSemaphore(value: 0)
         let result = DragPayloadResult()
-        provider.loadFileRepresentation(forTypeIdentifier: "public.file-url") { url, error in
-            if let url, error == nil { result.set(try? Data(contentsOf: url)) }
+        // The drag pasteboard reads the data of this type, which has to be the address of a file.
+        _ = provider.loadDataRepresentation(forTypeIdentifier: "public.file-url") { address, _ in
+            if let url = address.flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }), url.isFileURL { result.set(try? Data(contentsOf: url)) }
             completed.signal()
         }
         // AppKit blocks the UI thread in precisely this way. A UI-isolated loader
@@ -926,8 +927,7 @@ struct AppFixture {
 
     init(runner: FakeNotesRunner = FakeNotesRunner.sample(), debounce: Duration = .zero, syncInterval: Duration = .seconds(3)) async throws {
         let capture = try await CaptureHarness()
-        let defaults = try #require(UserDefaults(suiteName: "kopi-app-tests-\(UUID().uuidString)"))
-        let settings = KopiSettingsStore(defaults: defaults)
+        let settings = KopiSettingsStore(defaults: MemoryDefaults())
         self.settings = settings
         let notes = NotesTabViewModel(
             client: NotesAutomationClient(runner: runner, permission: FixedPermissionChecker(.authorized)),

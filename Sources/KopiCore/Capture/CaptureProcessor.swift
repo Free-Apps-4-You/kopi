@@ -140,8 +140,8 @@ public actor CaptureProcessor {
         capturedAt: Date,
         destination: CaptureDestination
     ) async throws -> ClipboardItemInsertion {
-        let flavour: ClipboardRepresentationKind
-        let data: Data
+        var flavour: ClipboardRepresentationKind
+        var data: Data
         if let image = Self.imageFlavour(in: snapshot), let bytes = snapshot.data(for: image.pasteboardType) {
             flavour = image
             data = bytes
@@ -167,6 +167,10 @@ public actor CaptureProcessor {
                 data = output as Data
             }
         } else { throw CaptureProcessorError.unsupportedContent }
+        if flavour == .tiff, let compressed = Self.png(fromTIFF: data) {
+            flavour = .png
+            data = compressed
+        }
         let stored = try await assetStore.importData(
             data,
             kind: .image,
@@ -177,11 +181,36 @@ public actor CaptureProcessor {
         return ClipboardItemInsertion(
             kind: .image,
             representations: [ClipboardRepresentation(kind: flavour, payload: .asset(stored.reference))],
+            // A picture copied as a file is found by its name, and pasted as that file again.
+            fileReferences: Self.imageFileURL(in: snapshot).flatMap { url in
+                Self.isPrivateAppStorage(url) ? nil : [FileReference(path: url.standardizedFileURL.path, displayName: url.lastPathComponent)]
+            } ?? [],
             sourceApp: sourceApp,
             origin: origin,
             capturedAt: capturedAt,
             destination: destination
         )
+    }
+
+    /// The same picture without loss as PNG. Many applications copy theirs as TIFF, which is not
+    /// compressed: a window on a large display takes 57 MB that way, and 1.4 MB this way. Whoever
+    /// asks for TIFF when it is pasted gets it from macOS.
+    ///
+    /// `nil` for what a PNG cannot hold, such as several pages or the colours of a printer.
+    static func png(fromTIFF data: Data) -> Data? {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  CGImageSourceGetType(source) as String? == UTType.tiff.identifier, CGImageSourceGetCount(source) == 1,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  [kCGImagePropertyColorModelRGB, kCGImagePropertyColorModelGray].contains(where: { properties[kCGImagePropertyColorModel] as? String == $0 as String }),
+                  (properties[kCGImagePropertyDepth] as? Int ?? 32) <= 16, properties[kCGImagePropertyIsFloat] as? Bool != true,
+                  (properties[kCGImagePropertyOrientation] as? Int ?? 1) == 1 else { return nil }
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImageFromSource(destination, source, 0, nil)
+            guard CGImageDestinationFinalize(destination), output.length < data.count else { return nil }
+            return output as Data
+        }
     }
 
     private func linkInsertion(
@@ -217,10 +246,7 @@ public actor CaptureProcessor {
     ) -> ClipboardItemInsertion {
         let html = snapshot.string(for: ClipboardRepresentationKind.html.pasteboardType)
         let rtf = snapshot.data(for: ClipboardRepresentationKind.rtf.pasteboardType)
-        let plainText = Self.plainText(in: snapshot)
-            ?? html.map(PlainTextExtraction.plainText(fromHTML:))
-            ?? rtf.map(PlainTextExtraction.plainText(fromRTF:))
-            ?? ""
+        let plainText = Self.plainText(in: snapshot) ?? Self.extractedText(in: snapshot) ?? ""
 
         var representations = [ClipboardRepresentation(kind: .plainText, payload: .text(plainText))]
         if let html {
@@ -263,7 +289,10 @@ public actor CaptureProcessor {
         guard urls.count == 1, let url = urls.first,
               UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
         else { return nil }
-        if isPrivateAppStorage(url) || imageFlavour(in: snapshot) != nil { return url }
+        // The picture itself is on the pasteboard, so its file need not be opened.
+        if imageFlavour(in: snapshot) != nil { return url }
+        // Without that it is kept as what it is, a file. Reading it would ask for permission.
+        if isPrivateAppStorage(url) { return nil }
         // A very large picture stays a file card: importing it would hold all of it in
         // memory, and keep a second copy of it on disk.
         if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maximumImportedImageSize { return nil }
@@ -321,6 +350,17 @@ public actor CaptureProcessor {
         return snapshot.string(for: ClipboardRepresentationKind.plainText.pasteboardType).flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// The text of a copy in whatever form it comes: as text, as formatted text or as an address.
+    static func text(in snapshot: PasteboardSnapshot) -> String? {
+        [plainText(in: snapshot), urlString(in: snapshot), extractedText(in: snapshot)].lazy.compactMap { $0 }.first { !$0.isEmpty }
+    }
+
+    /// The text of a copy that only comes formatted.
+    private static func extractedText(in snapshot: PasteboardSnapshot) -> String? {
+        snapshot.string(for: ClipboardRepresentationKind.html.pasteboardType).map(PlainTextExtraction.plainText(fromHTML:))
+            ?? snapshot.data(for: ClipboardRepresentationKind.rtf.pasteboardType).map(PlainTextExtraction.plainText(fromRTF:))
+    }
+
     /// The text of every item of a copy of several things of the same sort, such as the
     /// rows of a list, or `nil` when the copy is one thing. Items that offer different
     /// types are alternative forms of a single copy and are not joined. A link adds its
@@ -338,19 +378,24 @@ public actor CaptureProcessor {
         return pieces.count > 1 ? pieces : nil
     }
 
-    /// Formatted text that comes with a picture of itself in the same item. A picture
-    /// copied from a web page also carries HTML, but no text of its own, or only its
-    /// address.
+    /// Formatted text that comes with a picture of itself in the same item.
     static func isIllustratedText(_ snapshot: PasteboardSnapshot) -> Bool {
         snapshot.items.contains { item in
-            guard ClipboardRepresentationKind.allCases.contains(where: { $0.isImage && item.hasData(for: $0.pasteboardType) }),
-                  item.hasData(for: ClipboardRepresentationKind.html.pasteboardType) || item.hasData(for: ClipboardRepresentationKind.rtf.pasteboardType),
-                  let text = item.string(for: ClipboardRepresentationKind.plainText.pasteboardType)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty
-            else { return false }
-            let isAddress = !text.contains(where: \.isWhitespace) && URL(string: text)?.scheme != nil
-            return !isAddress
+            ClipboardRepresentationKind.allCases.contains { $0.isImage && item.hasData(for: $0.pasteboardType) } && isTextWithPicture(item)
         }
+    }
+
+    /// Whether a picture that comes with this item only illustrates its text, as spreadsheets and
+    /// word processors add one. A picture copied from a web page also carries HTML, but that
+    /// consists of the picture, and the text is missing or its address.
+    static func isTextWithPicture(_ item: PasteboardItemSnapshot) -> Bool {
+        let html = item.string(for: ClipboardRepresentationKind.html.pasteboardType)
+        guard html != nil || item.hasData(for: ClipboardRepresentationKind.rtf.pasteboardType),
+              let text = item.string(for: ClipboardRepresentationKind.plainText.pasteboardType)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return false }
+        let isAddress = !text.contains(where: \.isWhitespace) && URL(string: text)?.scheme != nil
+        // A cell may hold something like an address too, such as `ID:4711`, but no picture.
+        return !(isAddress && html?.range(of: "<img", options: .caseInsensitive) != nil)
     }
 
     /// Largest image file that is imported rather than referenced.

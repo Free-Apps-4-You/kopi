@@ -4,9 +4,9 @@ import KopiCore
 /// A focused item uses its natural content size, bounded by the panel and readable limits.
 @MainActor
 enum FocusPreviewSizing {
-    /// Everything around the text: the padding, the close bar, the divider, the actions and
+    /// Everything around the content: the padding, the close bar, the divider, the actions and
     /// the spacing between them, with a little room for rounding.
-    private static let textChromeHeight = KopiTheme.overlayPadding * 2 + 20 + 1 + 28 + 3 * 10 + 4
+    static let chromeHeight = KopiTheme.overlayPadding * 2 + 20 + 1 + 28 + 3 * 10 + 4
 
     /// Text beyond this length always fills the largest preview, so measuring more of it
     /// only costs time.
@@ -27,7 +27,7 @@ enum FocusPreviewSizing {
         let width = min(maxWidth, max(280, ceil(attributed.size().width) + 32))
         let bounds = attributed.boundingRect(with: CGSize(width: width - 32, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
         let maxHeight = max(96, min(430, available.height - 96))
-        return CGSize(width: width, height: min(maxHeight, max(122, ceil(bounds.height) + textChromeHeight)))
+        return CGSize(width: width, height: min(maxHeight, max(122, ceil(bounds.height) + chromeHeight)))
     }
 
     static func richText(_ document: RichTextDocument, available: CGSize) -> CGSize {
@@ -40,16 +40,23 @@ enum FocusPreviewSizing {
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
-        let height = ceil(layout.usedRect(for: container).height) + 110
+        // The text view keeps four points free above and below the text.
+        let height = ceil(layout.usedRect(for: container).height) + 8 + chromeHeight
         return CGSize(width: width, height: min(max(122, height), max(122, min(430, available.height - 96))))
+    }
+
+    /// A swatch and its three notations.
+    static func color(available: CGSize) -> CGSize {
+        let content: CGFloat = 64 + 3 * (12 + 22)
+        return CGSize(width: min(360, max(180, available.width - 48)), height: min(content + chromeHeight, max(122, available.height - 48)))
     }
 
     static func image(_ pixels: CGSize, available: CGSize) -> CGSize {
         let maxWidth = max(180, min(720, available.width - 96))
         let maxHeight = max(140, min(460, available.height - 96))
         guard pixels.width > 0, pixels.height > 0 else { return CGSize(width: min(320, maxWidth), height: min(220, maxHeight)) }
-        let scale = min(1, max(32, maxWidth - 32) / pixels.width, max(32, maxHeight - 108) / pixels.height)
+        let scale = min(1, max(32, maxWidth - 32) / pixels.width, max(32, maxHeight - chromeHeight) / pixels.height)
         return CGSize(width: min(maxWidth, max(220, ceil(pixels.width * scale) + 32)),
-                      height: min(maxHeight, ceil(pixels.height * scale) + 108))
+                      height: min(maxHeight, ceil(pixels.height * scale) + chromeHeight))
     }
 }

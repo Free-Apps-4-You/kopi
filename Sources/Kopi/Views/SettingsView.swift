@@ -11,7 +11,7 @@ struct SettingsView: View {
     @FocusState private var focusedField: Field?
     private var tab: SettingsTab { selectedTab.value }
 
-    private enum Field: Hashable { case bundleID }
+    private enum Field: Hashable { case bundleID, ignoredText }
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case opening = "Opening", history = "History", privacy = "Privacy", notes = "Notes", shortcuts = "Shortcuts", about = "About"
@@ -43,7 +43,7 @@ struct SettingsView: View {
                     switch tab {
                     case .opening: openingSection; pastingSection; radialSection; appearanceSection
                     case .history: historySection
-                    case .privacy: privacySection; captureSection
+                    case .privacy: privacySection; captureSection; rulesSection
                     case .notes: NotesSettingsSection(notes: model.notes)
                     case .shortcuts: shortcutSection; shortcutReference
                     case .about: DiagnosticsSection(model: model)
@@ -67,6 +67,10 @@ struct SettingsView: View {
         } message: {
             Text("Unpinned cards, their files and everything in Recently Deleted are removed for good. Pinned and collected cards are kept.")
         }
+        .alert(model.pendingRule?.title ?? "", isPresented: Binding(get: { model.pendingRule != nil }, set: { if !$0 { model.pendingRule = nil } }), presenting: model.pendingRule) { rule in
+            Button("Remove", role: .destructive) { Task { await rule.apply() } }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text($0.message) }
         .alert("Reset settings?", isPresented: $model.isConfirmingReset) {
             Button("Reset Settings", role: .destructive) { model.resetSettings() }
             Button("Cancel", role: .cancel) {}
@@ -79,11 +83,11 @@ struct SettingsView: View {
         HStack(spacing: 8) {
             ForEach(SettingsTab.allCases) { destination in
                 Button {
-                    model.setRecordingShortcut(false)
+                    model.setRecording(nil)
                     selectedTab.value = destination
                 } label: {
                     VStack(spacing: 7) {
-                        Image(systemName: destination.symbol).font(.system(size: 19, weight: .medium))
+                        Image(systemName: destination.symbol).font(.system(size: 19, weight: .medium)).frame(height: 22)
                         Text(destination.rawValue).font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(tab == destination ? KopiTheme.accent : .secondary)
@@ -163,7 +167,7 @@ struct SettingsView: View {
             Toggle("Paste it into the app in front", isOn: Binding(
                 get: { settings.settings.pastesDirectly }, set: { model.setPastesDirectly($0) }
             ))
-            detail("Return, a click, ⌘1–9 and the radial wheel then paste right away. ⌘C only copies.")
+            detail("Return, a click, ⌘1–9 and the radial wheel then paste right away. Otherwise, and always with ⌘C, Kopi copies the card and closes, ready for ⌘V.")
             if settings.settings.pastesDirectly || model.needsPastePermission {
                 HStack(spacing: 8) {
                     Image(systemName: model.canPaste ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -209,15 +213,15 @@ struct SettingsView: View {
             }
             SectionBox("Keep") {
                 Text("History").fontWeight(.medium)
-                KopiSegments(options: HistoryRetention.allCases, selection: model.retention, title: \.displayName) { value in Task { await model.setRetention(value) } }
+                KopiSegments(options: HistoryRetention.allCases, selection: model.retention, title: \.displayName) { value in Task { await model.requestRetention(value) } }
                 detail("Pinned and collected cards always stay.")
                 Text("Deleted cards").fontWeight(.medium).padding(.top, 4)
                 KopiSegments(options: DeletedCardRetention.allCases, selection: settings.settings.deletedCardRetention, title: \.displayName) { model.setDeletedCardRetention($0) }
                 detail("Bring them back with the trash button in Kopi.")
                 Advanced {
                     Text("Storage limit").fontWeight(.medium)
-                    KopiSegments(options: StorageLimit.allCases, selection: settings.settings.storageLimit, title: \.displayName) { model.setStorageLimit($0) }
-                    detail("The oldest cards make way first.")
+                    KopiSegments(options: StorageLimit.allCases, selection: settings.settings.storageLimit, title: \.displayName) { value in Task { await model.requestStorageLimit(value) } }
+                    detail("The oldest cards make way first. Pinned and collected cards stay and do not count.")
                 }
             }
             SectionBox("Saving copies") {
@@ -239,6 +243,16 @@ struct SettingsView: View {
                     get: { settings.settings.searchesImageText }, set: { model.setSearchesImageText($0) }
                 ))
                 detail("Kopi reads copied images on this Mac, so you can find a screenshot by what it says.")
+            }
+            SectionBox("Backup") {
+                HStack {
+                    detail("Cards, folders and pictures in one file. Restoring only adds the cards you do not have. Passwords stay out of it.")
+                    Spacer()
+                    if model.isBackingUp { ProgressView().controlSize(.small) }
+                    Button("Back Up…") { model.chooseBackupDestination() }.buttonStyle(KopiActionButtonStyle())
+                    Button("Restore…") { model.chooseBackupToRestore() }.buttonStyle(KopiActionButtonStyle())
+                }
+                .disabled(model.isBackingUp)
             }
             SectionBox("Clear history") {
                 HStack {
@@ -276,7 +290,8 @@ struct SettingsView: View {
 
     private func statistic(_ title: String, value: String, symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Image(systemName: symbol).font(.system(size: 14, weight: .medium))
+            // Symbols differ in height, and so would the boxes.
+            Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(height: 18)
                 .foregroundStyle(KopiTheme.accent).kopiTooltip(title)
             Text(value).font(.system(size: 25, weight: .semibold, design: .rounded)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
             Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -342,33 +357,63 @@ struct SettingsView: View {
         }
     }
 
+    /// Copies left out because of what they contain.
+    private var rulesSection: some View {
+        SectionBox("Never save copies that contain") {
+            Toggle("Numbers of payment cards", isOn: Binding(
+                get: { settings.settings.skipsCardNumbers }, set: { model.setSkipsCardNumbers($0) }
+            ))
+            ForEach(settings.settings.ignoredTexts, id: \.self) { text in
+                HStack(spacing: 8) {
+                    Text(text).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button { model.removeIgnoredText(text) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(KopiIconButtonStyle()).accessibilityLabel("Remove \(text)").kopiTooltip("Remove this rule")
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("Word, or /expression/", text: $model.newIgnoredText)
+                    .textFieldStyle(.plain)
+                    .focused($focusedField, equals: .ignoredText)
+                    .onSubmit { model.addIgnoredText(model.newIgnoredText) }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .kopiInputSurface(isFocused: focusedField == .ignoredText)
+                Button("Add") { model.addIgnoredText(model.newIgnoredText) }
+                    .buttonStyle(KopiActionButtonStyle())
+                    .disabled(model.newIgnoredText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            detail("Words are found in any case, and /sk-[a-z0-9]{20}/ is a regular expression. What you add to the collection yourself is always kept.")
+        }
+    }
+
     private var shortcutSection: some View {
-        SectionBox("Global shortcut") {
-            HStack(spacing: 16) {
-                ShortcutRecorderView(hotkey: settings.settings.hotkey,
-                    isRecording: Binding(get: { model.isRecordingShortcut }, set: { model.setRecordingShortcut($0) }),
-                    onChange: { model.setHotkey($0) })
-                    .frame(width: 190, height: 28)
-                Toggle("Enabled", isOn: Binding(get: { settings.settings.isHotkeyEnabled }, set: { model.setHotkeyEnabled($0) }))
-                Spacer()
-            }
-            detail("Click the shortcut to record a new one.")
-            Divider()
-            HStack(spacing: 16) {
-                ShortcutRecorderView(hotkey: settings.settings.pasteQueueHotkey,
-                    isRecording: Binding(get: { model.isRecordingQueueShortcut }, set: { model.setRecordingQueueShortcut($0) }),
-                    onChange: { model.setPasteQueueHotkey($0) })
-                    .frame(width: 190, height: 28)
-                Text("Paste the next card of the paste queue")
-                Spacer()
-            }
-            detail("Line cards up with ⌘L, or choose Collect Copies in the menu bar. The shortcut is only taken while cards are waiting.")
+        SectionBox("In every app") {
+            shortcutRow(.open, isOn: Binding(get: { settings.settings.isHotkeyEnabled }, set: { model.setHotkeyEnabled($0) }))
+            shortcutRow(.plainPaste, isOn: Binding(get: { settings.settings.isPlainPasteEnabled }, set: { model.setPlainPasteEnabled($0) }))
+            shortcutRow(.pasteQueue, isOn: nil)
+            detail("Click a shortcut to record a new one. The one for the paste queue is only taken while cards are waiting: line them up with ⌘L, or choose Collect Copies in the menu bar.")
+        }
+    }
+
+    private func shortcutRow(_ slot: SettingsViewModel.ShortcutSlot, isOn: Binding<Bool>?) -> some View {
+        HStack(spacing: 14) {
+            ShortcutRecorderView(hotkey: settings.settings[keyPath: slot.key], title: slot.title,
+                isRecording: Binding(get: { model.recording == slot }, set: { model.setRecording($0 ? slot : (model.recording == slot ? nil : model.recording)) }),
+                onChange: { model.setHotkey($0, for: slot) })
+                .frame(width: 130, height: 28)
+                .opacity(isOn?.wrappedValue == false ? 0.55 : 1)
+            Text(slot.title)
+            Spacer(minLength: 8)
+            if let isOn { Toggle(slot.title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small) }
         }
     }
 
     private var shortcutReference: some View {
         SectionBox("In Kopi") {
+            shortcut("Switch between the tabs", "⌃⇥")
+            shortcut("Search", "⌘F")
             shortcut("Select a card", "← → ↑ ↓")
+            shortcut("First and last card", "⌘↑ ⌘↓")
             shortcut("Select several", "⇧ with arrows, ⌘-click, ⌘A")
             shortcut(settings.settings.pastesDirectly ? "Paste selected card" : "Copy selected card", settings.settings.pastesDirectly ? "↩" : "↩ or ⌘C")
             shortcut("Copy without formatting", "⇧⌘C")
@@ -450,6 +495,14 @@ private struct DiagnosticsSection: View {
     @ObservedObject var model: SettingsViewModel
 
     var body: some View {
+        SectionBox("Kopi \(model.version)") {
+            HStack {
+                Text("Kopi never connects to the internet, so it cannot tell you about new versions. The page opens in your browser.")
+                    .foregroundStyle(KopiTheme.secondaryText).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("See New Versions") { model.openReleases() }.buttonStyle(KopiActionButtonStyle())
+            }
+        }
         SectionBox("Diagnostics") {
             ForEach(model.diagnostics) { fact in
                 HStack(alignment: .firstTextBaseline) {

@@ -51,4 +51,14 @@ struct FocusPreviewSizingTests {
         #expect(image.width <= small.width - 96)
         #expect(image.height <= small.height - 96)
     }
+
+    @Test("Formatted text and the notations of a color have the room they take")
+    func nothingIsCutOff() throws {
+        let document = try #require(RichTextCoding.document(fromHTML: "<p style=\"font-size: 13px; margin: 0\">One line</p>"))
+        let line = FocusPreviewSizing.richText(document, available: available)
+        // The insets of the text view, a line and everything around them.
+        #expect(line.height >= FocusPreviewSizing.chromeHeight + 8 + 15)
+        #expect(FocusPreviewSizing.color(available: available).height >= FocusPreviewSizing.chromeHeight + 64 + 3 * 34)
+        #expect(FocusPreviewSizing.color(available: CGSize(width: 300, height: 200)).height <= 152)
+    }
 }

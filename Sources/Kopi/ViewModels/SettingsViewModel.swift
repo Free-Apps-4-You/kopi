@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import KopiCore
+import UniformTypeIdentifiers
 
 /// State of the Settings window.
 ///
@@ -17,17 +18,29 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var statistics: HistoryStatistics?
     @Published private(set) var launchAtLoginStatus: LaunchAtLogin.Status = .disabled
     @Published private(set) var isClearingHistory = false
+    /// A backup is being written or brought back.
+    @Published private(set) var isBackingUp = false
     @Published private(set) var message: String?
-    @Published private(set) var isRecordingShortcut = false
-    @Published private(set) var isRecordingQueueShortcut = false
+    /// The shortcut that takes the next key press.
+    @Published private(set) var recording: ShortcutSlot?
     @Published private(set) var diagnostics: [DiagnosticFact] = []
     /// Whether macOS lets Kopi paste, which can change while this window is open.
     @Published private(set) var canPaste = PasteSender().isAllowed()
     private var permissionTask: Task<Void, Never>?
     @Published var newExcludedApplication: String = ""
+    @Published var newIgnoredText: String = ""
     /// Drives the Clear History confirmation dialog.
     @Published var isConfirmingClear = false
     @Published var isConfirmingReset = false
+    /// A rule that would remove cards at once, until the user agrees to it.
+    @Published var pendingRule: PendingRule?
+
+    struct PendingRule: Identifiable {
+        let title: String
+        let message: String
+        let apply: @MainActor () async -> Void
+        var id: String { title }
+    }
     /// Applications currently running, offered as exclusion candidates.
     @Published private(set) var runningApplications: [SourceAppInfo] = []
 
@@ -95,6 +108,7 @@ final class SettingsViewModel: ObservableObject {
             DiagnosticFact(name: "Processor", value: processor),
             DiagnosticFact(name: "Saving copies", value: environment.captureStatus.state.displayName),
             DiagnosticFact(name: "Excluded apps", value: "\(settings.settings.excludedApplications.count)"),
+            DiagnosticFact(name: "Rules", value: "\(settings.settings.ignoredTexts.count)\(settings.settings.skipsCardNumbers ? ", card numbers left out" : "")"),
             DiagnosticFact(name: "Direct pasting", value: settings.settings.pastesDirectly ? (PasteSender().isAllowed() ? "On" : "On, not allowed by macOS") : "Off"),
             DiagnosticFact(name: "Apple Notes", value: notes.state.isConnected ? "Connected, \(notes.notes.count) notes" : "Not connected")
         ]
@@ -146,6 +160,28 @@ final class SettingsViewModel: ObservableObject {
 
     // MARK: - History
 
+    /// Asks first when cards would be gone the moment the setting changes. A click on the wrong word
+    /// must not cost anybody months of copies.
+    func requestRetention(_ retention: HistoryRetention) async {
+        guard self.retention != retention else { return }
+        let count = (try? await store.cardCount(expiredUnder: retention)) ?? 0
+        guard count > 0 else { return await setRetention(retention) }
+        let age = retention.isSessionScoped ? "from before Kopi was last opened" : "older than \(retention.displayName)"
+        pendingRule = PendingRule(title: "Remove \(count.formatted()) card\(count == 1 ? "" : "s") now?",
+                                  message: "\(count == 1 ? "It is" : "They are") \(age). Pinned and collected cards stay. This cannot be undone.") { [weak self] in
+            await self?.setRetention(retention)
+        }
+    }
+
+    func requestStorageLimit(_ limit: StorageLimit) async {
+        guard settings.settings.storageLimit != limit else { return }
+        guard let byteCount = limit.byteCount, (try? await store.exceedsStorageLimit(byteCount)) == true else { return setStorageLimit(limit) }
+        pendingRule = PendingRule(title: "Remove the oldest cards now?",
+                                  message: "Your history takes more than \(limit.displayName). Pinned and collected cards stay. This cannot be undone.") { [weak self] in
+            self?.setStorageLimit(limit)
+        }
+    }
+
     func setRetention(_ retention: HistoryRetention) async {
         guard self.retention != retention else { return }
         do {
@@ -164,13 +200,106 @@ final class SettingsViewModel: ObservableObject {
         do {
             let report = try await store.clearHistory()
             statistics = try? await store.statistics()
-            await environment.panelModel.reloadAll()
+            await environment.panelModel.historyWasCleared()
             show("Removed \(report.removedItemCount) card\(report.removedItemCount == 1 ? "" : "s"). Pinned and collected cards were kept.")
         } catch {
             show(userFacingDescription(error))
         }
         isClearingHistory = false
     }
+
+    // MARK: - Backup
+
+    private static let backupType = UTType("com.kopi.backup") ?? UTType(filenameExtension: HistoryStore.backupFileExtension, conformingTo: .package)
+
+    func chooseBackupDestination() {
+        let panel = NSSavePanel()
+        panel.message = "The backup is not encrypted. Keep it where only you can open it."
+        panel.nameFieldStringValue = "Kopi " + Date().formatted(.iso8601.year().month().day())
+        panel.allowedContentTypes = [Self.backupType].compactMap { $0 }
+        let onlyCollection = NSButton(checkboxWithTitle: "Only the collection", target: nil, action: nil)
+        onlyCollection.sizeToFit()
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: onlyCollection.frame.width + 40, height: onlyCollection.frame.height + 20))
+        onlyCollection.setFrameOrigin(NSPoint(x: 20, y: 10))
+        accessory.addSubview(onlyCollection)
+        panel.accessoryView = accessory
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard response == .OK, let url = panel.url else { return }
+                let isLimited = onlyCollection.state == .on
+                Task { await self?.writeBackup(to: url, onlyCollection: isLimited) }
+            }
+        }
+    }
+
+    func chooseBackupToRestore() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a backup. Its cards are added to those you have now."
+        panel.prompt = "Restore"
+        // Finder takes a backup for a folder where Kopi was never installed.
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard response == .OK, let url = panel.url else { return }
+                Task { await self?.restoreBackup(from: url) }
+            }
+        }
+    }
+
+    func writeBackup(to url: URL, onlyCollection: Bool) async {
+        guard !isBackingUp else { return }
+        isBackingUp = true
+        defer { isBackingUp = false }
+        do {
+            let report = try await store.writeBackup(to: url, onlyCollection: onlyCollection)
+            show("Backed up \(Self.cards(report.cards)).\(Self.missing(report))")
+        } catch {
+            show(userFacingDescription(error))
+        }
+    }
+
+    func restoreBackup(from url: URL) async {
+        guard !isBackingUp else { return }
+        isBackingUp = true
+        defer { isBackingUp = false }
+        do {
+            let report = try await store.restoreBackup(from: url)
+            environment.panelModel.historyDidChange()
+            await environment.panelModel.reloadFolders()
+            statistics = try? await store.statistics()
+            if report.cards == 0, report.alreadyThere > 0 {
+                show("You have everything in this backup already.\(Self.missing(report))")
+            } else {
+                let known = report.alreadyThere == 0 ? "" : " You had \(report.alreadyThere.formatted()) already."
+                var limit = ""
+                // Said right away. The oldest cards make way at the next round of upkeep, which are those.
+                if let byteCount = settings.settings.storageLimit.byteCount, (try? await store.exceedsStorageLimit(byteCount)) == true {
+                    limit = " They do not all fit your storage limit, and the oldest go first."
+                }
+                show("Restored \(Self.cards(report.cards)).\(known)\(Self.missing(report))\(limit)")
+            }
+        } catch {
+            show(userFacingDescription(error))
+        }
+    }
+
+    private static func cards(_ count: Int) -> String { "\(count.formatted()) card\(count == 1 ? "" : "s")" }
+
+    private static func missing(_ report: HistoryBackupReport) -> String {
+        report.missingFiles == 0 ? "" : " \(report.missingFiles.formatted()) file\(report.missingFiles == 1 ? "" : "s") could not be read."
+    }
+
+    // MARK: - Versions
+
+    /// The page with all versions. Kopi does not look for new ones itself, since it never connects to
+    /// the internet.
+    func openReleases() {
+        guard let url = URL(string: "https://github.com/Free-Apps-4-You/kopi/releases/latest") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development" }
 
     // MARK: - Capture
 
@@ -232,31 +361,79 @@ final class SettingsViewModel: ObservableObject {
         show("Kopi no longer captures from \(trimmed)")
     }
 
+    // MARK: - Rules
+
+    func setSkipsCardNumbers(_ skips: Bool) { settings.update { $0.skipsCardNumbers = skips } }
+
+    func addIgnoredText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard CaptureRules.isValid(trimmed) else {
+            show("This expression is not complete. Leave the slashes out to look for the text itself")
+            return
+        }
+        newIgnoredText = ""
+        guard !settings.settings.ignoredTexts.contains(trimmed) else { return }
+        settings.update { $0.ignoredTexts.append(trimmed) }
+        show("Copies with this are no longer saved. Cards you have already stay")
+    }
+
+    func removeIgnoredText(_ text: String) { settings.update { $0.ignoredTexts.removeAll { $0 == text } } }
+
     func removeExcludedApplication(_ identifier: String) {
         setExcludedApplications(settings.settings.excludedApplications.filter { $0 != identifier })
     }
 
-    // MARK: - Shortcut
+    // MARK: - Shortcuts
 
-    func setHotkey(_ hotkey: HotkeyDefinition) {
-        settings.update { $0.hotkey = hotkey }
-        show("Shortcut set to \(hotkey.displayString)")
+    /// The shortcuts that work in every application.
+    enum ShortcutSlot: CaseIterable, Sendable {
+        case open, pasteQueue, plainPaste
+
+        var title: String {
+            switch self {
+            case .open: "Open Kopi"
+            case .pasteQueue: "Paste the next card of the paste queue"
+            case .plainPaste: "Paste without formatting"
+            }
+        }
+
+        var key: WritableKeyPath<KopiSettings, HotkeyDefinition> & Sendable {
+            switch self {
+            case .open: \.hotkey
+            case .pasteQueue: \.pasteQueueHotkey
+            case .plainPaste: \.plainPasteHotkey
+            }
+        }
+    }
+
+    func setHotkey(_ hotkey: HotkeyDefinition, for slot: ShortcutSlot) {
+        guard hotkey.isValid, !hotkey.isReserved else {
+            let isTyping = hotkey.modifiers.isEmpty || hotkey.modifiers == .shift
+            show(isTyping ? "\(hotkey.displayString) is needed for typing. Add ⌘, ⌥ or ⌃" : "\(hotkey.displayString) belongs to the application in front. Add ⌥ or ⌃")
+            return
+        }
+        // macOS hands a shortcut to one of them only, and nobody could tell to which.
+        var others = ShortcutSlot.allCases.filter { $0 != slot }.map { (settings.settings[keyPath: $0.key], $0.title) }
+        if settings.settings.radialEnabled { others.append((settings.settings.radialTrigger.hotkey, "Radial clipboard")) }
+        if let other = others.first(where: { $0.0.keyCode == hotkey.keyCode && $0.0.modifiers == hotkey.modifiers }) {
+            show("\(hotkey.displayString) is the shortcut for “\(other.1)” already")
+            return
+        }
+        settings.update { $0[keyPath: slot.key] = hotkey }
+        show("\(slot.title): \(hotkey.displayString)")
     }
 
     func setHotkeyEnabled(_ enabled: Bool) {
         settings.update { $0.isHotkeyEnabled = enabled }
     }
 
-    func setRecordingShortcut(_ recording: Bool) {
-        isRecordingShortcut = recording
+    func setPlainPasteEnabled(_ enabled: Bool) {
+        settings.update { $0.isPlainPasteEnabled = enabled }
+        if enabled, !PasteSender().isAllowed() { show("Kopi takes the formatting off. macOS does not let it paste yet, so press ⌘V afterwards") }
     }
 
-    func setPasteQueueHotkey(_ hotkey: HotkeyDefinition) {
-        settings.update { $0.pasteQueueHotkey = hotkey }
-        show("Paste queue shortcut set to \(hotkey.displayString)")
-    }
-
-    func setRecordingQueueShortcut(_ recording: Bool) { isRecordingQueueShortcut = recording }
+    func setRecording(_ slot: ShortcutSlot?) { recording = slot }
 
     func setHoverReveal(_ reveal: HoverReveal) {
         settings.update { $0.hoverReveal = reveal }

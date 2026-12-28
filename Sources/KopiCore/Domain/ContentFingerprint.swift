@@ -24,7 +24,8 @@ public struct ContentFingerprint: RawRepresentable, Hashable, Sendable, Codable,
         for representation in representations.sorted(by: { $0.kind.rawValue < $1.kind.rawValue }) {
             components.append("rep:\(representation.kind.rawValue):\(representation.contentHash)")
         }
-        for file in fileReferences.sorted(by: { $0.path < $1.path }) {
+        // A picture is the same picture wherever its file is.
+        for file in (kind == .image ? [] : fileReferences).sorted(by: { $0.path < $1.path }) {
             let size = file.byteSize.map(String.init) ?? "-"
             components.append("file:\(file.isDirectory ? "d" : "f"):\(file.path):\(size)")
         }

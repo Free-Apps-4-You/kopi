@@ -40,7 +40,7 @@ final class KopiTooltipPresenter {
             panel.contentView = NSHostingView(rootView: Text(text).font(.system(size: 11)).lineLimit(4).frame(maxWidth: 320).padding(.horizontal, 8).padding(.vertical, 5).background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 6)))
             let size = panel.contentView?.fittingSize ?? CGSize(width: 100, height: 24)
             let point = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first { $0.frame.contains(point) }?.visibleFrame ?? ScreenGeometry.fallback.visibleFrame
+            let screen = ScreenGeometry.screen(at: point)?.visibleFrame ?? ScreenGeometry.fallback.visibleFrame
             panel.setFrame(CGRect(x: min(max(point.x + 10, screen.minX), screen.maxX - size.width),
                                   y: max(screen.minY, point.y - size.height - 12), width: size.width, height: size.height), display: false)
             panel.orderFrontRegardless()
@@ -56,7 +56,11 @@ final class KopiTooltipPresenter {
         panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
         panel.isExcludedFromWindowsMenu = true
         panel.setAccessibilityElement(false)
-        panel.level = .popUpMenu; panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = true
+        panel.level = .popUpMenu; panel.ignoresMouseEvents = true
+        // Kopi's panel is open while another application is the active one. Hidden then, no tooltip
+        // ever appeared in it.
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.panel = panel
         return panel
     }

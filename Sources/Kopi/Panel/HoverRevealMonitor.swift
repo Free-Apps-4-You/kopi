@@ -99,8 +99,10 @@ final class HoverRevealMonitor {
     private func refreshTargets() {
         targets = Self.currentTargets()
         targetsCheckedAt = ProcessInfo.processInfo.systemUptime
-        state.reset()
         cancelDeadline()
+        // The panel was closed under the pointer, which has not moved since. Changing to another
+        // space is no reason to open it again.
+        if state.isSuppressed { state.suppress(at: NSEvent.mouseLocation, targets: targets) } else { state.reset() }
     }
 
     private func handle(_ event: NSEvent) {

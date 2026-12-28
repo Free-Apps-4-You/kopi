@@ -5,7 +5,7 @@ import Foundation
 public enum CardExport {
     public struct Report: Sendable, Hashable {
         public var writtenCount = 0
-        /// Cards of which nothing could be written.
+        /// Cards of which nothing, or not all, could be written.
         public var failedCount = 0
     }
 
@@ -14,8 +14,7 @@ public enum CardExport {
         for itemID in itemIDs {
             do {
                 guard let detail = try await store.detail(for: itemID) else { throw HistoryStoreError.itemNotFound(itemID) }
-                try await write(detail, assets: store.assetStore, to: directory)
-                report.writtenCount += 1
+                if try await write(detail, assets: store.assetStore, to: directory) { report.writtenCount += 1 } else { report.failedCount += 1 }
             } catch {
                 report.failedCount += 1
             }
@@ -23,7 +22,8 @@ public enum CardExport {
         return report
     }
 
-    private static func write(_ detail: ClipboardItemDetail, assets: AssetStore, to directory: URL) async throws {
+    /// Reports whether all of the card was written.
+    private static func write(_ detail: ClipboardItemDetail, assets: AssetStore, to directory: URL) async throws -> Bool {
         let name = fileName(for: detail.summary)
         switch detail.summary.kind {
         case .text:
@@ -52,16 +52,17 @@ public enum CardExport {
                 if !CaptureProcessor.isPrivateAppStorage(file.url), file.isOriginalAvailable { source = file.url }
                 else if let snapshot = file.snapshot { source = assets.fileURL(for: snapshot) }
                 else { continue }
-                let original = file.displayName as NSString
-                try FileManager.default.copyItem(at: source, to: free(clean(original.deletingPathExtension), original.pathExtension, in: directory))
+                // A copy of a file is called like the file, however long or unusual that is.
+                try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: free(file.displayName, in: directory))
                 written += 1
             }
-            guard written > 0 else { throw ClipboardServiceError.originalMissing(detail.id) }
+            return written == detail.fileReferences.count
         }
+        return true
     }
 
     /// A name made of the card's title, without anything a file name cannot have.
-    static func fileName(for item: ClipboardItemSummary) -> String {
+    public static func fileName(for item: ClipboardItemSummary) -> String {
         let title = item.label.flatMap { $0.isEmpty ? nil : $0 } ?? (item.kind == .link ? item.domain ?? item.displayTitle : item.displayTitle)
         return clean(title)
     }
@@ -70,8 +71,15 @@ public enum CardExport {
         let forbidden = CharacterSet(charactersIn: "/:\\").union(.controlCharacters).union(.newlines)
         let name = text.components(separatedBy: forbidden).joined(separator: " ").split(separator: " ").joined(separator: " ")
         // A leading dot would hide the file.
-        let visible = String(name.drop { $0 == "." || $0 == " " }.prefix(60)).trimmingCharacters(in: .whitespaces)
+        let visible = String(name.drop { $0 == "." || $0 == " " }.prefix(60)).limited(toBytes: 200).trimmingCharacters(in: .whitespaces)
         return visible.isEmpty ? "Card" : visible
+    }
+
+    private static func free(_ fileName: String, in directory: URL) -> URL {
+        let name = fileName as NSString
+        // What follows the dot of `.env` is no extension.
+        guard !name.deletingPathExtension.isEmpty, !fileName.hasPrefix(".") || name.deletingPathExtension.dropFirst().contains(".") else { return free(fileName, "", in: directory) }
+        return free(name.deletingPathExtension, name.pathExtension, in: directory)
     }
 
     /// A file that is there already is never replaced.

@@ -17,12 +17,21 @@ public struct SnippetTemplate: Sendable, Hashable {
         let range: NSRange
         let name: String
         let detail: String?
+        /// What `{{uuid}}` stands for. Decided once, so what is copied is what was shown.
+        let identifier = UUID().uuidString
+    }
+
+    /// A blank and the text that takes its place.
+    public struct Replacement: Sendable, Hashable {
+        /// Counted in UTF-16.
+        public let range: NSRange
+        public let text: String
     }
 
     /// Longer names are code of a templating language rather than something to ask a person.
     private static let maximumNameLength = 40
     private static let automaticNames: Set<String> = ["date", "time", "clipboard", "uuid"]
-    private static let pattern = try? NSRegularExpression(pattern: #"\{\{\s*([\p{L}_][\p{L}\p{N}_ .\-]*?)\s*(?::([^{}\n]*))?\}\}"#)
+    private static let pattern = try? NSRegularExpression(pattern: #"\{\{\s*([\p{L}_][\p{L}\p{M}\p{N}_ .\-]*?)\s*(?::([^{}\n]*))?\}\}"#)
 
     public let text: String
     private let blanks: [Blank]
@@ -42,9 +51,14 @@ public struct SnippetTemplate: Sendable, Hashable {
         guard !blanks.isEmpty else { return nil }
         self.text = text
         self.blanks = blanks
-        var seen = Set<String>()
-        fields = blanks.filter { !Self.automaticNames.contains($0.name.lowercased()) && seen.insert($0.name).inserted }
-            .map { Field(name: $0.name, suggestion: $0.detail?.trimmingCharacters(in: .whitespaces) ?? "") }
+        var names: [String] = [], suggestions: [String: String] = [:]
+        for blank in blanks where !Self.automaticNames.contains(blank.name.lowercased()) {
+            if suggestions[blank.name] == nil { names.append(blank.name) }
+            // The suggestion may come with any mention of the name.
+            let suggestion = blank.detail?.trimmingCharacters(in: .whitespaces) ?? ""
+            if suggestions[blank.name, default: ""].isEmpty { suggestions[blank.name] = suggestion }
+        }
+        fields = names.map { Field(name: $0, suggestion: suggestions[$0] ?? "") }
     }
 
     /// Whether filling the template in needs what is on the clipboard now.
@@ -59,12 +73,24 @@ public struct SnippetTemplate: Sendable, Hashable {
         timeZone: TimeZone = .current
     ) -> String {
         let result = NSMutableString(string: text)
-        // From the end, so the positions of the blanks before it stay right, and nothing that
-        // was filled in is ever taken for another blank.
-        for blank in blanks.reversed() {
-            result.replaceCharacters(in: blank.range, with: value(of: blank, values: values, clipboard: clipboard, now: now, locale: locale, timeZone: timeZone))
+        for replacement in replacements(with: values, clipboard: clipboard, now: now, locale: locale, timeZone: timeZone) {
+            result.replaceCharacters(in: replacement.range, with: replacement.text)
         }
         return result as String
+    }
+
+    /// What goes where, from the end of the text to its beginning. That way the positions before a
+    /// blank stay right, and nothing that was filled in is ever taken for another blank.
+    public func replacements(
+        with values: [String: String] = [:],
+        clipboard: String? = nil,
+        now: Date = Date(),
+        locale: Locale = .current,
+        timeZone: TimeZone = .current
+    ) -> [Replacement] {
+        blanks.reversed().map { blank in
+            Replacement(range: blank.range, text: value(of: blank, values: values, clipboard: clipboard, now: now, locale: locale, timeZone: timeZone))
+        }
     }
 
     private func value(of blank: Blank, values: [String: String], clipboard: String?, now: Date, locale: Locale, timeZone: TimeZone) -> String {
@@ -82,7 +108,7 @@ public struct SnippetTemplate: Sendable, Hashable {
         case "clipboard":
             return clipboard ?? ""
         case "uuid":
-            return UUID().uuidString
+            return blank.identifier
         default:
             if let value = values[blank.name], !value.isEmpty { return value }
             return fields.first { $0.name == blank.name }?.suggestion ?? ""

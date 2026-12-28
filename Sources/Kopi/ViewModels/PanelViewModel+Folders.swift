@@ -64,12 +64,15 @@ extension PanelViewModel {
     /// Puts cards into a folder. Cards of the history are collected on the way, as a copy.
     func move(_ itemIDs: [ClipboardItemID], to folderID: ClipFolderID?) async {
         do {
-            var collected: [ClipboardItemID] = []
+            var collected: [ClipboardItemID] = [], settled: Set<ClipboardItemID> = []
             for itemID in itemIDs {
-                if summary(for: itemID)?.isCollection == true { collected.append(itemID) }
-                else { collected.append(try await store.addToCollection(itemID).itemID) }
+                if summary(for: itemID)?.isCollection == true { collected.append(itemID); continue }
+                let copy = try await store.addToCollection(itemID)
+                collected.append(copy.itemID)
+                // Collected before, maybe into a folder, and nobody asked to take it out of that.
+                if folderID == nil, !copy.didCreateItem { settled.insert(copy.itemID) }
             }
-            try await store.setFolder(folderID, for: collected)
+            try await store.setFolder(folderID, for: collected.filter { !settled.contains($0) })
             marks.clear()
             await reloadAll()
             await reload(.collection)

@@ -85,6 +85,8 @@ public enum ClipboardCaptureOutcome: Sendable, Hashable {
     case excludedApp(changeCount: Int)
     /// The copy is marked as a password or as temporary content, so it was not read.
     case confidential(changeCount: Int)
+    /// The copy contains something the user does not want saved.
+    case ruledOut(changeCount: Int)
     /// The pasteboard held nothing Kopi understands.
     case unsupported(changeCount: Int)
     /// Content preparation or storage failed. The failed generation is not retried.
@@ -116,6 +118,7 @@ public enum ClipboardCaptureOutcome: Sendable, Hashable {
              .rejectedSnapshot(let changeCount),
              .excludedApp(let changeCount),
              .confidential(let changeCount),
+             .ruledOut(let changeCount),
              .unsupported(let changeCount),
              .failed(let changeCount, _):
             changeCount
@@ -151,6 +154,8 @@ public final class ClipboardCaptureStatus: ObservableObject {
     @Published public private(set) var revision = 0
     /// The most recent capture. Unlike ``state``, this changes on every stored card.
     @Published public private(set) var latestCapture: ClipboardCaptureSignal?
+    /// Why the last copy could not be saved, until one could be again.
+    @Published public private(set) var failure: String?
 
     public nonisolated init() {}
 
@@ -164,5 +169,9 @@ public final class ClipboardCaptureStatus: ObservableObject {
     /// Records a capture that landed, waking observers even when ``state`` did not change.
     func applyCapture(_ signal: ClipboardCaptureSignal) {
         latestCapture = signal
+    }
+
+    func applyFailure(_ reason: String?) {
+        if failure != reason { failure = reason }
     }
 }

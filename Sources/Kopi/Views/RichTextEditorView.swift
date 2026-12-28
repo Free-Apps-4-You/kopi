@@ -27,6 +27,7 @@ struct RichTextEditorView: NSViewRepresentable {
     func makeNSView(context: Context) -> RichTextEditorHost {
         let host = RichTextEditorHost()
         host.textView.delegate = context.coordinator
+        context.coordinator.follow(host.textView)
         host.setText(RichTextCoding.displayString(from: document))
         context.coordinator.lastEmitted = document
         return host
@@ -34,7 +35,7 @@ struct RichTextEditorView: NSViewRepresentable {
 
     func updateNSView(_ nsView: RichTextEditorHost, context: Context) {
         context.coordinator.document = $document
-        guard context.coordinator.lastEmitted != document else { return }
+        guard context.coordinator.lastEmitted != document, !nsView.textView.hasMarkedText() else { return }
         context.coordinator.lastEmitted = document
         nsView.setText(RichTextCoding.displayString(from: document))
     }
@@ -44,13 +45,25 @@ struct RichTextEditorView: NSViewRepresentable {
         var document: Binding<RichTextDocument>
         /// Document last exchanged with the text view, so update cycles stop here.
         var lastEmitted: RichTextDocument?
+        private var undoObserver: UndoObserver?
 
         init(document: Binding<RichTextDocument>) {
             self.document = document
         }
 
+        /// Takes over what is undone and redone as well.
+        func follow(_ textView: NSTextView) {
+            undoObserver = UndoObserver(undoManager: { [weak textView] in textView?.undoManager }) { [weak self, weak textView] in
+                if let textView { self?.emit(textView) }
+            }
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            emit(textView)
+        }
+
+        private func emit(_ textView: NSTextView) {
             let document = RichTextCoding.editedDocument(from: textView.attributedString())
             lastEmitted = document
             self.document.wrappedValue = document
@@ -165,7 +178,7 @@ final class RichTextEditorHost: NSView {
 }
 
 /// Text view that owns the ⌘B, ⌘I and ⌘U shortcuts of the editor.
-final class FormattingTextView: NSTextView {
+final class FormattingTextView: SteadyTextView {
     /// The keyboard went to something else while the editor was on screen.
     private(set) var hasGivenUpKeyboard = false
 
@@ -174,6 +187,18 @@ final class FormattingTextView: NSTextView {
         if window != nil { hasGivenUpKeyboard = true }
         return true
     }
+
+    /// The colours close with the editor they were opened for, which they would otherwise go on
+    /// telling about every choice after it is gone.
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        guard newWindow == nil, showsColors else { return }
+        showsColors = false
+        NSColorPanel.shared.setTarget(nil)
+        NSColorPanel.shared.setAction(nil)
+        NSColorPanel.shared.orderOut(nil)
+    }
+    private var showsColors = false
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -197,7 +222,13 @@ final class FormattingTextView: NSTextView {
         let panel = NSColorPanel.shared
         panel.setTarget(self)
         panel.setAction(#selector(NSTextView.changeColor(_:)))
-        panel.orderFront(nil)
+        // Kopi is not the active application while its panel is open, and the colours would stay
+        // hidden for that reason, or behind the panel.
+        panel.hidesOnDeactivate = false
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        panel.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
+        showsColors = true
+        panel.orderFrontRegardless()
     }
 
     @objc func toggleStrike() {
@@ -231,17 +262,22 @@ final class FormattingTextView: NSTextView {
     @objc func bulletList() { applyList(marker: .disc) }
     @objc func numberedList() { applyList(marker: .decimal) }
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let index = characterIndexForInsertion(at: point)
-        let text = string as NSString
-        if index < text.length {
-            let marker = text.substring(with: NSRange(location: index, length: 1))
-            if marker == "☐" || marker == "☑" {
-                insertText(marker == "☐" ? "☑" : "☐", replacementRange: NSRange(location: index, length: 1))
-                return
-            }
+        if let box = checkBox(at: convert(event.locationInWindow, from: nil)) {
+            insertText((string as NSString).substring(with: box) == "☐" ? "☑" : "☐", replacementRange: box)
+            return
         }
         super.mouseDown(with: event)
+    }
+
+    /// The check box under a point. The place for the insertion mark nearest to its right half is
+    /// already the one behind it, so both neighbours are looked at.
+    func checkBox(at point: NSPoint) -> NSRange? {
+        let index = characterIndexForInsertion(at: point), text = string as NSString
+        return [index, index - 1].filter { $0 >= 0 && $0 < text.length }.map { NSRange(location: $0, length: 1) }.first { range in
+            guard ["☐", "☑"].contains(text.substring(with: range)), let window else { return false }
+            let rect = convert(window.convertFromScreen(firstRect(forCharacterRange: range, actualRange: nil)), from: nil)
+            return rect.insetBy(dx: -1, dy: -1).contains(point)
+        }
     }
 
     @objc func checklist() {
@@ -302,32 +338,124 @@ final class FormattingTextView: NSTextView {
         }
     }
 
-    override func insertNewline(_ sender: Any?) {
-        let range = (string as NSString).paragraphRange(for: selectedRange())
-        let line = (string as NSString).substring(with: range).trimmingCharacters(in: .newlines)
-        let components = line.components(separatedBy: "\t")
-        let checklist = line.hasPrefix("☐ ") || line.hasPrefix("☑ ")
-        let list = (typingAttributes[.paragraphStyle] as? NSParagraphStyle)?.textLists.last
-        guard checklist || (list != nil && components.count >= 3) else { super.insertNewline(sender); return }
-        let prefix: String
-        let content: String
-        if checklist {
-            prefix = "☐ "
-            content = String(line.dropFirst(2))
-        } else {
-            let number = Int(components[1].filter(\.isNumber)) ?? 1
-            prefix = "\t" + (list?.marker(forItemNumber: number + 1) ?? "•") + "\t"
-            content = components.dropFirst(2).joined(separator: "\t")
+    // MARK: - Return in a list
+
+    /// An entry of a list or a checklist, whose marker is part of the text.
+    private struct ListEntry {
+        /// The line and its break.
+        let paragraph: NSRange
+        /// The marker as it is shown, without the tabs or the space around it.
+        let marker: String
+        /// The marker with everything up to the text of the entry.
+        let markerLength: Int
+        /// `nil` for a checklist.
+        let list: NSTextList?
+        let isEmpty: Bool
+    }
+
+    private static let listMarker = try? NSRegularExpression(pattern: #"^\t([^\t\n]*)\t"#)
+
+    private static func entry(in text: NSAttributedString, at location: Int) -> ListEntry? {
+        let string = text.string as NSString
+        let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
+        guard paragraph.length > 0 else { return nil }
+        let line = string.substring(with: paragraph).trimmingCharacters(in: .newlines) as NSString
+        if line.hasPrefix("☐ ") || line.hasPrefix("☑ ") {
+            return ListEntry(paragraph: paragraph, marker: "☐", markerLength: 2, list: nil, isEmpty: line.length == 2)
         }
-        if content.isEmpty {
-            var attributes = typingAttributes
-            attributes[.paragraphStyle] = NSParagraphStyle.default
-            insertFormatted(NSAttributedString(string: "", attributes: attributes), replacementRange: range)
-            typingAttributes = attributes
+        guard let list = (text.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle)?.textLists.last,
+              let match = listMarker?.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length)) else { return nil }
+        return ListEntry(paragraph: paragraph, marker: line.substring(with: match.range(at: 1)), markerLength: match.range.length,
+                         list: list, isEmpty: match.range.length == line.length)
+    }
+
+    /// Return continues a list, and leaves it on an entry without text. In front of an entry it makes
+    /// room for another one above.
+    override func insertNewline(_ sender: Any?) {
+        guard let storage = textStorage, let entry = Self.entry(in: storage, at: selectedRange().location) else { return super.insertNewline(sender) }
+        let selection = selectedRange(), attributes = typingAttributes
+        let start = entry.paragraph.location
+        // Everything that can change, in one step that is undone in one.
+        let end = max(endOfList(entry), NSMaxRange((string as NSString).paragraphRange(for: selection)))
+        let text = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: NSRange(location: start, length: end - start)))
+        let number = number(of: entry)
+        let caret: Int, renumbered: Int, next: Int
+        let leaves = entry.isEmpty && selection.length == 0
+        if leaves {
+            // The line itself stays, also between two others.
+            text.deleteCharacters(in: NSRange(location: 0, length: entry.markerLength))
+            text.addAttribute(.paragraphStyle, value: NSParagraphStyle.default, range: NSRange(location: 0, length: entry.paragraph.length - entry.markerLength))
+            (caret, renumbered, next) = (0, entry.paragraph.length - entry.markerLength, number)
         } else {
-            // Insert once: older macOS text views also continue lists in super,
-            // which would duplicate our marker before this insertion.
-            insertFormatted(NSAttributedString(string: "\n" + prefix, attributes: typingAttributes), replacementRange: selectedRange())
+            let isInFront = selection.length == 0 && selection.location <= start + entry.markerLength
+            // Older versions of macOS continue lists by themselves, so all of it is inserted here.
+            let added = Self.lead(of: entry, number: isInFront ? number : number + 1)
+            if isInFront {
+                text.insert(NSAttributedString(string: added + "\n", attributes: storage.attributes(at: start, effectiveRange: nil)), at: 0)
+                (caret, renumbered, next) = (added.utf16.count + 1 + entry.markerLength, added.utf16.count + 1, number + 1)
+            } else {
+                // The marker stays when it is selected as well.
+                let first = max(selection.location - start, entry.markerLength)
+                let split = NSRange(location: first, length: max(0, NSMaxRange(selection) - start - first))
+                text.replaceCharacters(in: split, with: NSAttributedString(string: "\n" + added, attributes: attributes))
+                caret = split.location + 1 + added.utf16.count
+                renumbered = NSMaxRange((text.string as NSString).paragraphRange(for: NSRange(location: caret, length: 0)))
+                next = number + 2
+            }
+        }
+        if let list = entry.list { Self.renumber(list, in: text, from: renumbered, next: next) }
+        insertFormatted(text, replacementRange: NSRange(location: start, length: end - start))
+        setSelectedRange(NSRange(location: start + min(caret, text.length), length: 0))
+        typingAttributes = attributes
+        if leaves { typingAttributes[.paragraphStyle] = NSParagraphStyle.default }
+    }
+
+    /// Where the last entry of the same list ends. What is nested in it is a list of its own.
+    private func endOfList(_ entry: ListEntry) -> Int {
+        var end = NSMaxRange(entry.paragraph)
+        guard let list = entry.list, let storage = textStorage else { return end }
+        storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: end, length: storage.length - end)) { value, range, _ in
+            if (value as? NSParagraphStyle)?.textLists.last === list { end = NSMaxRange(range) }
+        }
+        return end
+    }
+
+    /// The number an entry shows, or for letters and Roman numerals the one it stands for.
+    private func number(of entry: ListEntry) -> Int {
+        guard let list = entry.list, let storage = textStorage else { return 1 }
+        if let shown = Int(entry.marker.filter(\.isNumber)) { return shown }
+        var number = max(1, list.startingItemNumber), location = 0
+        while location < entry.paragraph.location {
+            let paragraph = (string as NSString).paragraphRange(for: NSRange(location: location, length: 0))
+            if (storage.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle)?.textLists.last === list { number += 1 }
+            location = NSMaxRange(paragraph)
+        }
+        return number
+    }
+
+    /// What stands in front of an entry like this one, with another number.
+    private static func lead(of entry: ListEntry, number: Int) -> String {
+        guard let list = entry.list else { return "☐ " }
+        guard list.isOrdered else { return "\t\(entry.marker)\t" }
+        // `1.` stays with its point, whatever the list itself would write.
+        let digits = (entry.marker as NSString).range(of: "[0-9]+", options: .regularExpression)
+        let marker = digits.location == NSNotFound ? list.marker(forItemNumber: number) : (entry.marker as NSString).replacingCharacters(in: digits, with: "\(number)")
+        return "\t\(marker)\t"
+    }
+
+    /// Lets the entries of a list from a place on count on from `next`.
+    private static func renumber(_ list: NSTextList, in text: NSMutableAttributedString, from location: Int, next: Int) {
+        guard list.isOrdered else { return }
+        var location = location, next = next
+        while location < text.length {
+            var end = NSMaxRange((text.string as NSString).paragraphRange(for: NSRange(location: location, length: 0)))
+            if let entry = entry(in: text, at: location), entry.list === list {
+                let lead = lead(of: entry, number: next)
+                text.replaceCharacters(in: NSRange(location: location, length: entry.markerLength), with: lead)
+                end += lead.utf16.count - entry.markerLength
+                next += 1
+            }
+            location = end
         }
     }
 
@@ -348,18 +476,21 @@ final class FormattingTextView: NSTextView {
             }
         }
         content.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]))
-        insertFormatted(content, replacementRange: selectedRange())
+        // A table begins on a line of its own. The text before it would become part of its first cell.
+        let selection = selectedRange()
+        if (string as NSString).paragraphRange(for: NSRange(location: selection.location, length: 0)).location < selection.location {
+            content.insert(NSAttributedString(string: "\n", attributes: typingAttributes), at: 0)
+        }
+        insertFormatted(content, replacementRange: selection)
     }
 
     /// Replacing attributed content directly avoids AppKit's input-method insertion
     /// normalizing pasted font sizes to the current typing font.
     private func insertFormatted(_ replacement: NSAttributedString, replacementRange range: NSRange) {
+        // The text view notes down how to undo this when it is asked. Doing so here as well took back
+        // the change twice, and with it text that had nothing to do with it.
         guard let storage = textStorage,
               shouldChangeText(in: range, replacementString: replacement.string) else { return }
-        let old = storage.attributedSubstring(from: range)
-        undoManager?.registerUndo(withTarget: self) { view in
-            view.insertFormatted(old, replacementRange: NSRange(location: range.location, length: replacement.length))
-        }
         storage.replaceCharacters(in: range, with: replacement)
         setSelectedRange(NSRange(location: range.location + replacement.length, length: 0))
         if replacement.length > 0 { typingAttributes = replacement.attributes(at: replacement.length - 1, effectiveRange: nil) }

@@ -7,21 +7,54 @@ struct ComparisonState: Identifiable {
     let firstTitle: String
     let secondTitle: String
     let result: TextComparison
+    let rows: [TextComparison.Row]
 }
 
 /// Small windows on top of the cards, one at a time.
 extension PanelViewModel {
-    var hasSheet: Bool { showsRecentlyDeleted || folderDraft != nil || templateDraft != nil || comparison != nil }
+    var hasSheet: Bool { showsRecentlyDeleted || showsPasteQueue || folderDraft != nil || templateDraft != nil || comparison != nil || qrCode != nil }
 
     /// Whether the one on top has fields to type into.
-    var sheetTakesText: Bool { folderDraft != nil || templateDraft != nil }
+    var sheetTakesText: Bool { !showsPasteQueue && !showsRecentlyDeleted && (folderDraft != nil || templateDraft != nil) }
 
-    /// Closes the one on top.
+    /// Closes the one on top. The queue and the deleted cards can be asked for in the menu bar while a
+    /// form that was begun is kept, and are shown above it then.
     func closeSheet() {
-        if folderDraft != nil { folderDraft = nil }
+        if showsPasteQueue { showsPasteQueue = false }
+        else if showsRecentlyDeleted { showsRecentlyDeleted = false }
+        else if folderDraft != nil { folderDraft = nil }
         else if templateDraft != nil { templateDraft = nil }
         else if comparison != nil { comparison = nil }
-        else { showsRecentlyDeleted = false }
+        else { qrCode = nil }
+    }
+
+    func openPasteQueue() {
+        requestLeavingEditor { [weak self] in
+            self?.closePreview()
+            self?.showsPasteQueue = true
+        }
+    }
+
+    /// Shows the text or the address of a card as a QR code.
+    func showQRCode(of itemID: ClipboardItemID) async {
+        guard let text = await detail(for: itemID)?.pasteableText, QRCode.canShow(text), let image = QRCode.image(for: text) else {
+            showStatus("This text is too long for a QR code")
+            return
+        }
+        closePreview()
+        qrCode = QRCodeState(text: text, image: image)
+    }
+
+    func copyQRCode(_ code: QRCodeState) async {
+        let bitmap = NSBitmapImageRep(cgImage: code.image)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { return }
+        do {
+            _ = try await service.copyImageToPasteboard(data, kind: .png)
+            qrCode = nil
+            didCopy("QR code copied")
+        } catch {
+            report(error: error)
+        }
     }
 
     func openRecentlyDeleted() {
@@ -61,19 +94,16 @@ extension PanelViewModel {
 
     func markAll() { marks.markAll(visibleCards.map(\.id)) }
 
-    /// Copies the chosen cards together, and reports whether all of them could be.
-    @discardableResult
-    func copyMarked() async -> Bool {
+    /// Copies the chosen cards together, and has them pasted if that is wanted and all of them are there.
+    func copyMarked(separator: CardSeparator = .line, pastes: Bool = false) async {
         let ids = marks.itemIDs
-        guard !ids.isEmpty else { return false }
+        guard !ids.isEmpty else { return }
         do {
-            let copy = try await service.copyCards(ids)
+            let copy = try await service.copyCards(ids, separator: separator.text)
             marks.clear()
-            showStatus(copy.message, isError: !copy.isComplete)
-            return copy.isComplete
+            if pastes, copy.isComplete { onPasteRequested?() } else { didCopy(copy) }
         } catch {
             report(error: error)
-            return false
         }
     }
 
@@ -115,8 +145,11 @@ extension PanelViewModel {
         let ids = marks.itemIDs
         guard ids.count == 2, let first = await detail(for: ids[0]), let second = await detail(for: ids[1]),
               let old = first.pasteableText, let new = second.pasteableText else { return }
-        let result = await Task.detached(priority: .userInitiated) { TextComparison(old, new) }.value
-        comparison = ComparisonState(firstTitle: first.summary.displayTitle, secondTitle: second.summary.displayTitle, result: result)
+        let (result, rows) = await Task.detached(priority: .userInitiated) {
+            let result = TextComparison(old, new)
+            return (result, result.rows())
+        }.value
+        comparison = ComparisonState(firstTitle: first.summary.displayTitle, secondTitle: second.summary.displayTitle, result: result, rows: rows)
     }
 
     func exportCards(_ itemIDs: [ClipboardItemID]) {

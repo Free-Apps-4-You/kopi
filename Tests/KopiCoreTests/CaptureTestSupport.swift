@@ -217,6 +217,7 @@ final class StubFrontmostApp: FrontmostAppProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var app: SourceAppInfo?
     private var lookups = 0
+    private var known: [Int: SourceAppInfo] = [:]
 
     var current: SourceAppInfo? {
         get { lock.withLock { app } }
@@ -224,6 +225,9 @@ final class StubFrontmostApp: FrontmostAppProviding, @unchecked Sendable {
     }
 
     var lookupCount: Int { lock.withLock { lookups } }
+
+    func setKnownSource(_ app: SourceAppInfo, of changeCount: Int) { lock.withLock { known[changeCount] = app } }
+    func knownSource(of changeCount: Int) -> SourceAppInfo? { lock.withLock { known[changeCount] } }
 
     func frontmostApp() -> SourceAppInfo? {
         lock.withLock {

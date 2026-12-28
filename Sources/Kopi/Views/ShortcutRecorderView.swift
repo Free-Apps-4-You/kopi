@@ -8,6 +8,8 @@ import KopiCore
 /// Settings window has the keyboard, so no permission is involved.
 struct ShortcutRecorderView: NSViewRepresentable {
     let hotkey: HotkeyDefinition
+    /// What the shortcut is for, which VoiceOver says.
+    let title: String
     @Binding var isRecording: Bool
     let onChange: (HotkeyDefinition) -> Void
 
@@ -19,6 +21,7 @@ struct ShortcutRecorderView: NSViewRepresentable {
         let field = RecorderField()
         field.coordinator = context.coordinator
         field.hotkey = hotkey
+        field.title = title
         return field
     }
 
@@ -71,6 +74,7 @@ struct ShortcutRecorderView: NSViewRepresentable {
     /// Field that shows the shortcut and takes the next key press while recording.
     final class RecorderField: NSView {
         weak var coordinator: Coordinator?
+        var title = "Global shortcut"
         var hotkey: HotkeyDefinition? {
             didSet { needsDisplay = true }
         }
@@ -82,7 +86,7 @@ struct ShortcutRecorderView: NSViewRepresentable {
 
         override func isAccessibilityElement() -> Bool { true }
         override func accessibilityRole() -> NSAccessibility.Role? { .button }
-        override func accessibilityLabel() -> String? { "Global shortcut" }
+        override func accessibilityLabel() -> String? { "Shortcut: \(title)" }
         override func accessibilityValue() -> Any? { isRecording ? "Press shortcut" : hotkey?.displayString ?? "None" }
         override func accessibilityHelp() -> String? { "Press to record a new shortcut. Escape cancels." }
         override func accessibilityPerformPress() -> Bool {

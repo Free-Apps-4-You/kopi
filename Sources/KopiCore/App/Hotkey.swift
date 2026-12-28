@@ -78,6 +78,26 @@ public struct HotkeyDefinition: Sendable, Hashable, Codable {
         !modifiers.isEmpty && !keyLabel.isEmpty && !Self.isModifierKeyCode(keyCode)
     }
 
+    /// Whether other applications cannot do without this shortcut: ⇧ with a letter is typing, and ⌘C
+    /// or ⌘W mean the same everywhere. Registered here, none of them would receive it any more, so it
+    /// cannot be chosen. One that was chosen before this was checked keeps working.
+    public var isReserved: Bool {
+        switch modifiers {
+        case .shift: !Self.functionKeyCodes.contains(keyCode)
+        case .command: Self.standardCommandKeys.contains(keyLabel)
+        case [.command, .shift]: keyLabel == "Z"
+        default: false
+        }
+    }
+
+    /// What ⌘ and a key do in every application.
+    private static let standardCommandKeys: Set<String> = [
+        "A", "C", "F", "H", "M", "N", "O", "P", "Q", "S", "T", "V", "W", "X", "Z", ",", "⇥", "Space"
+    ]
+
+    /// F1 to F12, which type nothing.
+    private static let functionKeyCodes: Set<UInt16> = [96, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
+
     /// Virtual key codes that are modifier keys themselves.
     public static let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
 
@@ -104,6 +124,10 @@ public struct HotkeyDefinition: Sendable, Hashable, Codable {
     /// Label of a key press: the typed character, or the name of a key without one.
     public static func keyLabel(keyCode: UInt16, characters: String) -> String? {
         let trimmed = characters.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Arrow and function keys come with characters of their own that no font can show.
+        if let scalar = trimmed.unicodeScalars.first, scalar.properties.generalCategory == .control || (0xF700...0xF8FF).contains(scalar.value) {
+            return specialKeyNames[keyCode]
+        }
         if let character = trimmed.first, !character.isNewline, character != "\u{7F}" {
             if character == " " { return "Space" }
             return String(character).uppercased()

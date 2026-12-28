@@ -17,9 +17,11 @@ public struct PasteboardFlavour: Sendable, Hashable, Identifiable {
 
     public var id: String { type }
 
-    /// The bytes decoded as UTF-8, when the flavour is text at all.
+    /// The bytes decoded as UTF-8, when the flavour is text at all. The character with the number
+    /// zero is left out: it means nothing in a text, and the database would end the text there.
     public var string: String? {
-        String(data: data, encoding: .utf8)
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        return data.contains(0) ? text.replacingOccurrences(of: "\0", with: "") : text
     }
 }
 
@@ -113,6 +115,16 @@ public protocol PasteboardAccessing: Sendable {
     /// or temporary. Answered from the offered types alone, without reading the content.
     var isConfidential: Bool { get }
 
+    /// Whether nothing is offered at all, as in the moment between an application clearing the
+    /// pasteboard and filling it. Both belong to one generation.
+    var isEmpty: Bool { get }
+
+    /// The types offered now. More may join them within the same generation.
+    var offeredTypes: [String] { get }
+
+    /// Whether the content was copied on another device of the user and came over by itself.
+    var isFromAnotherDevice: Bool { get }
+
     /// Reads the flavours Kopi understands. The result records the generation that
     /// was current when the read started.
     func readSnapshot() throws -> PasteboardSnapshot
@@ -128,6 +140,9 @@ public protocol PasteboardAccessing: Sendable {
 
 extension PasteboardAccessing {
     public var isConfidential: Bool { false }
+    public var isEmpty: Bool { false }
+    public var offeredTypes: [String] { [] }
+    public var isFromAnotherDevice: Bool { false }
 }
 
 /// Types an application adds to a copy that clipboard managers must leave alone:
@@ -146,7 +161,8 @@ public enum ConfidentialPasteboardMarker {
         "com.agilebits.onepassword",
         "de.petermaurer.TransientPasteboardType",
         "com.typeit4me.clipping",
-        "Pasteboard generator type"
+        "Pasteboard generator type",
+        "net.antelle.keeweb"
     ]
 }
 

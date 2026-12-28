@@ -98,7 +98,9 @@ public actor AssetStore {
     /// The copy is made beside the store and moved into place only once it is complete,
     /// so an interrupted copy is never mistaken for the finished one.
     public func snapshotFile(at source: URL, createdAt: Date = Date(), leased: Bool = false) async throws -> AssetSnapshot {
-        let source = source.standardizedFileURL
+        // A link stands for what it leads to. A copy of the link itself would be lost with that.
+        let name = source
+        let source = source.standardizedFileURL.resolvingSymlinksInPath()
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
@@ -121,8 +123,8 @@ public actor AssetStore {
         let relativePath = Self.relativePath(
             kind: .fileSnapshot,
             digest: digest,
-            fileExtension: isFolder ? nil : source.pathExtension,
-            fileNameHint: isFolder ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
+            fileExtension: isFolder ? nil : name.pathExtension,
+            fileNameHint: isFolder ? name.lastPathComponent : name.deletingPathExtension().lastPathComponent
         )
         let destination = try fileURL(forRelativePath: relativePath)
         if leased { leases.retain(relativePath) }
@@ -143,10 +145,34 @@ public actor AssetStore {
                 byteCount: byteCount,
                 contentHash: digest,
                 createdAt: createdAt,
-                originalPath: source.path
+                originalPath: name.path
             ),
             wasCreated: created
         )
+    }
+
+    /// Takes a stored file over from the same place in another folder of assets, such as a backup,
+    /// once it proves to be what its entry says. The file is leased as an import is.
+    func adopt(_ reference: AssetReference, from directory: URL) async throws {
+        let destination = try fileURL(forRelativePath: reference.relativePath)
+        let source = directory.appendingPathComponent(reference.relativePath).standardizedFileURL
+        // A link would lead out of the backup.
+        guard source.resolvingSymlinksInPath().path.hasPrefix(directory.standardizedFileURL.resolvingSymlinksInPath().path + "/") else { throw AssetStoreError.assetNotFound(reference.id) }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory) else { throw AssetStoreError.assetNotFound(reference.id) }
+        let isFolder = isDirectory.boolValue
+        let digest = try? await Task.detached(priority: .utility) {
+            isFolder ? try ContentHasher.sha256Hex(directoryAt: source) : try ContentHasher.sha256Hex(fileAt: source)
+        }.value
+        guard digest == reference.contentHash else { throw AssetStoreError.assetNotFound(reference.id) }
+        leases.retain(reference.relativePath)
+        do {
+            guard !Self.isComplete(destination, isDirectory: isFolder, byteCount: reference.byteCount) else { return }
+            _ = try await copy(source, to: destination, isDirectory: isFolder, byteCount: reference.byteCount)
+        } catch {
+            leases.release(reference.relativePath)
+            throw Self.copyError(error, path: source.path)
+        }
     }
 
     /// Copies through the staging folder, returning whether this call put the file there.
@@ -186,7 +212,7 @@ public actor AssetStore {
     ///
     /// Stored names start with a digest. The copy made here is a clone on the same
     /// volume, and is cleared away with the other leftovers at the next launch.
-    func exportedFile(for reference: AssetReference, named name: String) throws -> URL {
+    public func exportedFile(for reference: AssetReference, named name: String) throws -> URL {
         let source = fileURL(for: reference)
         guard FileManager.default.fileExists(atPath: source.path) else {
             throw AssetStoreError.assetNotFound(reference.id)
@@ -194,7 +220,7 @@ public actor AssetStore {
         let directory = rootDirectory
             .appendingPathComponent(Self.exportDirectoryName, isDirectory: true)
             .appendingPathComponent(String(reference.id.rawValue.prefix(32)), isDirectory: true)
-        let destination = directory.appendingPathComponent(Self.sanitizedName(name) ?? source.lastPathComponent)
+        let destination = directory.appendingPathComponent(Self.exportName(name) ?? source.lastPathComponent)
         guard !FileManager.default.fileExists(atPath: destination.path) else { return destination }
         do {
             try Self.createDirectoryIfNeeded(directory)
@@ -332,16 +358,34 @@ public actor AssetStore {
         return "\(kind.directoryName)/\(name)"
     }
 
+    /// Room for a name beside the digest and the extension. macOS counts the bytes of a file name,
+    /// and a character of Korean or an emoji has many.
+    private static let longestHint = 160
+    private static let longestFileName = 250
+
     private static func sanitizedName(_ hint: String?) -> String? {
         guard let hint, !hint.isEmpty else { return nil }
-        let allowed = hint.map { character -> Character in
+        let cleaned = String(withoutSeparators(hint).prefix(64)).limited(toBytes: longestHint).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// The whole name, for a file somebody is going to see. Only one that is too long for a file is
+    /// cut, and never its extension, which tells what the file is.
+    private static func exportName(_ name: String) -> String? {
+        let name = withoutSeparators(name).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != ".", name != ".." else { return nil }
+        let fileExtension = (name as NSString).pathExtension
+        guard name.utf8.count > longestFileName, !fileExtension.isEmpty, fileExtension.utf8.count < 20 else { return name.limited(toBytes: longestFileName) }
+        return (name as NSString).deletingPathExtension.limited(toBytes: longestFileName - fileExtension.utf8.count - 1) + "." + fileExtension
+    }
+
+    private static func withoutSeparators(_ name: String) -> String {
+        String(name.map { character -> Character in
             switch character {
             case "/", ":", "\\", "\0", "\n": "-"
             default: character
             }
-        }
-        let cleaned = String(allowed).prefix(64).trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : String(cleaned)
+        })
     }
 
     private static func createDirectoryIfNeeded(_ url: URL) throws {
@@ -383,5 +427,17 @@ public actor AssetStore {
             return .insufficientSpace(path)
         }
         return .copyFailed("\(path): \(error.localizedDescription)")
+    }
+}
+
+extension String {
+    /// The beginning that fits into `count` bytes, without cutting a character in half.
+    func limited(toBytes count: Int) -> String {
+        guard utf8.count > count else { return self }
+        var used = 0
+        return String(prefix { character in
+            used += character.utf8.count
+            return used <= count
+        })
     }
 }

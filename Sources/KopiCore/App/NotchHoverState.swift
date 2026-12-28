@@ -6,6 +6,8 @@ public struct NotchHoverState {
     private var target: CGRect?
     private var enteredAt: TimeInterval?
     private var suppressed = false
+    /// The pointer has to leave before anything opens again.
+    public var isSuppressed: Bool { suppressed }
     public init() {}
 
     public static func contains(_ point: CGPoint, in rect: CGRect) -> Bool {

@@ -20,6 +20,7 @@ final class AppEnvironment {
     /// Reads the text in copied images, so they can be searched.
     let imageText: ImageTextIndexer
     private var imageTextSubscription: AnyCancellable?
+    private var readingResumption: AnyCancellable?
     private var memoryPressure: (any DispatchSourceMemoryPressure)?
     let captureStatus: ClipboardCaptureStatus
     let notes: any NotesClient
@@ -123,12 +124,10 @@ final class AppEnvironment {
     ///
     /// Nothing here reaches the user's history, notes or preferences, and the
     /// clipboard is never observed, so the renderer can run while the Mac is in use.
-    static func showcase(rootDirectory: URL) throws -> AppEnvironment {
+    static func showcase(rootDirectory: URL, defaults: UserDefaults? = nil, pasteboard: any PasteboardAccessing = NSPasteboardAccess()) throws -> AppEnvironment {
         let suiteName = "com.kopi.Kopi.showcase"
-        if let defaults = UserDefaults(suiteName: suiteName) {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        let settings = KopiSettingsStore(defaults: UserDefaults(suiteName: suiteName))
+        if defaults == nil { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let settings = KopiSettingsStore(defaults: defaults ?? UserDefaults(suiteName: suiteName))
         let assetStore = try AssetStore(rootDirectory: rootDirectory)
         let store = try HistoryStore(
             path: rootDirectory.appendingPathComponent("history.sqlite").path,
@@ -138,7 +137,7 @@ final class AppEnvironment {
         let processor = CaptureProcessor(assetStore: assetStore)
         let service = ClipboardService(
             store: store,
-            pasteboard: NSPasteboardAccess(),
+            pasteboard: pasteboard,
             processor: processor,
             lifecycle: WorkspaceLifecycleObserver(),
             frontmostApp: WorkspaceFrontmostAppProvider(),
@@ -201,6 +200,11 @@ final class AppEnvironment {
             imageTextSubscription = captureStatus.$latestCapture.compactMap { $0 }.filter { $0.summary.kind == .image }.sink { _ in
                 Task { await imageText.wake() }
             }
+            panelModel.onCollected = { Task { await imageText.wake() } }
+            // Reading waits while the Mac saves power or runs hot, and goes on afterwards.
+            readingResumption = NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification))
+                .sink { _ in Task { await imageText.wake() } }
             releaseMemoryUnderPressure()
             await panelModel.warmUp()
         } catch {
@@ -229,7 +233,7 @@ final class AppEnvironment {
         // quarter of a second. Better now than while the panel shows its first web copy.
         _ = RichTextCoding.document(fromHTML: "<p>Kopi</p>")
         do {
-            if try await store.repairImageFileCards(using: processor) > 0 { panelModel.historyDidChange() }
+            if try await store.repairImageFileCardsOnce(using: processor) > 0 { panelModel.historyDidChange() }
         } catch {
             panelModel.queueStatus("Some earlier image files could not be restored. New copies will still be captured.")
         }
@@ -257,6 +261,7 @@ final class AppEnvironment {
     private func applyToService(_ settings: KopiSettings) async {
         await service.setExcludedApplications(settings.exclusion)
         await service.setSkipsConfidentialCopies(settings.skipsConfidentialCopies)
+        await service.setRules(settings.captureRules)
         await service.setCapturePaused(settings.isCapturePaused && !settings.pauseIsOver())
         await maintenance.setRules(storageLimit: settings.storageLimit, deletedCardRetention: settings.deletedCardRetention)
         if isTidy { await imageText.setEnabled(settings.searchesImageText) }
@@ -277,7 +282,7 @@ final class AppEnvironment {
             }
             do {
                 let report = try await store.clearHistory()
-                await panelModel.reloadAll()
+                await panelModel.historyWasCleared()
                 panelModel.showStatus("Removed \(report.removedItemCount) card\(report.removedItemCount == 1 ? "" : "s")")
             } catch {
                 panelModel.report(error: error)

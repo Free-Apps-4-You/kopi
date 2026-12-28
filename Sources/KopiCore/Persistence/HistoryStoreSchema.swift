@@ -4,6 +4,20 @@ import GRDB
 /// Database schema of the history store.
 enum HistoryStoreSchema {
     static func migrate(_ writer: any DatabaseWriter) throws {
+        try migrator().migrate(writer)
+    }
+
+    /// Steps that version 0.2 and a build before it took under names of their own. A history that began
+    /// with one of them still lists them, which does not make it one of the future.
+    private static let earlySteps: Set<String> = ["v3_copily_metadata", "v4_kopi_metadata"]
+
+    /// Whether a later version of Kopi has worked on this database.
+    static func isNewer(_ db: Database) throws -> Bool {
+        let migrator = migrator()
+        return try !migrator.appliedIdentifiers(db).subtracting(migrator.migrations).subtracting(earlySteps).isEmpty
+    }
+
+    private static func migrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1") { db in
             try db.execute(sql: schemaV1)
@@ -18,7 +32,16 @@ enum HistoryStoreSchema {
         migrator.registerMigration("v4") { db in
             try db.execute(sql: schemaV4)
         }
-        try migrator.migrate(writer)
+        migrator.registerMigration("v5") { db in
+            try db.execute(sql: schemaV5)
+            // The rules of folding changed, and the addresses of links are searched in readable form.
+            for row in try Row.fetchAll(db, sql: "SELECT row_id, search_text, primary_url FROM clip_item WHERE kind = 'link' AND instr(primary_url, '%') > 0") {
+                guard let address: String = row["primary_url"], let readable = address.removingPercentEncoding, readable != address else { continue }
+                try db.execute(sql: "UPDATE clip_item SET search_text = ? WHERE row_id = ?", arguments: [(row["search_text"] as String) + "\n" + readable, row["row_id"] as Int64])
+            }
+            try refoldSearchText(db)
+        }
+        return migrator
     }
 
     /// `clip_item.row_id` is an autoincrementing rowid that never changes, so the
@@ -166,6 +189,14 @@ enum HistoryStoreSchema {
     CREATE INDEX clip_trash_asset_asset ON clip_trash_asset(asset_id);
     """
 
+    /// Indexes for what refers to an asset. SQLite looks for references itself whenever an asset is
+    /// removed, and read through all of the stored content for every single one. Emptying the trash
+    /// took seconds, during which nothing that was copied could be saved.
+    private static let schemaV5 = """
+    CREATE INDEX clip_representation_asset ON clip_representation(asset_id);
+    CREATE INDEX clip_file_snapshot ON clip_file(snapshot_asset_id);
+    """
+
     /// Stored search text follows the folding rules of ``ClipboardSearchText``, so cards
     /// saved before accents were folded are found by the same queries as new ones.
     private static func refoldSearchText(_ db: Database) throws {
@@ -189,6 +220,8 @@ enum MetadataKey: String {
     case retention = "retention"
     case ownCopyItemID = "own_copy_item_id"
     case ownCopyChangeCount = "own_copy_change_count"
+    case imageBeingRead = "image_being_read"
+    case imageFilesRepaired = "image_files_repaired"
 }
 
 /// Role of an asset reference, so an asset can be shared by representations and

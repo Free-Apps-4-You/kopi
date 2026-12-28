@@ -4,6 +4,10 @@ import Foundation
 public struct SourceAppInfo: Sendable, Hashable, Codable {
     public static let kopiBundleIdentifier = "com.kopi.app"
     public static let kopiBundleIdentifiers = [kopiBundleIdentifier]
+    /// The mark macOS puts on a copy that came over from another device, which stands in for the
+    /// application nobody can know.
+    public static let anotherDeviceIdentifier = "com.apple.is-remote-clipboard"
+    public static let anotherDevice = SourceAppInfo(bundleIdentifier: anotherDeviceIdentifier, name: "Another Device")
 
     public static func canonicalBundleIdentifier(_ identifier: String) -> String {
         kopiBundleIdentifiers.contains(identifier) ? kopiBundleIdentifier : identifier

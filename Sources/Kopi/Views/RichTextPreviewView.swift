@@ -37,7 +37,7 @@ struct RichTextPreviewView: NSViewRepresentable {
     }
 }
 
-final class PreviewTextView: NSTextView {
+final class PreviewTextView: SteadyTextView {
     var document: RichTextDocument?
     var ignoresPointer = false
     override func hitTest(_ point: NSPoint) -> NSView? { ignoresPointer ? nil : super.hitTest(point) }

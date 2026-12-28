@@ -32,8 +32,11 @@ public struct RichTextDocument: Sendable, Hashable, Codable {
     /// Native rich-text representations preserve paragraph styles, tables and lists.
     public var preservedRTF: Data?
     public var preservedHTML: String?
+    /// What is pasted without formatting, where that is not just the text of the runs: the cells of a
+    /// table stand in columns, and pictures leave nothing behind.
+    public var unformattedText: String?
     public var runs: [Run] {
-        didSet { preservedRTF = nil; preservedHTML = nil }
+        didSet { preservedRTF = nil; preservedHTML = nil; unformattedText = nil }
     }
 
     public init(runs: [Run]) {
@@ -46,7 +49,7 @@ public struct RichTextDocument: Sendable, Hashable, Codable {
     }
 
     public var plainText: String {
-        runs.map(\.text).joined()
+        unformattedText ?? runs.map(\.text).joined()
     }
 
     public var isEmpty: Bool {

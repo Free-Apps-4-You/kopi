@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 import KopiCore
 
-/// Menu bar item: a left click opens the panel, a right click opens the menu with
-/// Open, Clear History, Settings and Quit.
+/// Menu bar item: a left click opens the panel, a right click opens the menu with the last
+/// copies, Open, Clear History, Settings and Quit.
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
@@ -11,8 +11,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let open: () -> Void
     private let togglePause: () -> Void
     private let pauseFor: (TimeInterval) -> Void
+    private let recentCopies: () async -> [ClipboardItemSummary]
+    private let thumbnail: (ClipboardItemSummary) async -> CGImage?
+    private let use: (ClipboardItemID) -> Void
     private let queue: PasteQueueModel
     private let pasteNext: () -> Void
+    private let showQueue: () -> Void
     private let openRecentlyDeleted: () -> Void
     private let clearHistory: () -> Void
     private let openSettings: () -> Void
@@ -25,14 +29,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let tooltipOwner = UUID()
     private var tooltipText = "Kopi — click to show or hide"
     private var tooltipTracking: NSTrackingArea?
+    private var isPreparingMenu = false
+    private var thumbnailTask: Task<Void, Never>?
 
     init(
         toggle: @escaping () -> Void,
         open: @escaping () -> Void,
         togglePause: @escaping () -> Void,
         pauseFor: @escaping (TimeInterval) -> Void,
+        recentCopies: @escaping () async -> [ClipboardItemSummary],
+        thumbnail: @escaping (ClipboardItemSummary) async -> CGImage?,
+        use: @escaping (ClipboardItemID) -> Void,
         queue: PasteQueueModel,
         pasteNext: @escaping () -> Void,
+        showQueue: @escaping () -> Void,
         openRecentlyDeleted: @escaping () -> Void,
         clearHistory: @escaping () -> Void,
         openSettings: @escaping () -> Void,
@@ -43,8 +53,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.open = open
         self.togglePause = togglePause
         self.pauseFor = pauseFor
+        self.recentCopies = recentCopies
+        self.thumbnail = thumbnail
+        self.use = use
         self.queue = queue
         self.pasteNext = pasteNext
+        self.showQueue = showQueue
         self.openRecentlyDeleted = openRecentlyDeleted
         self.clearHistory = clearHistory
         self.openSettings = openSettings
@@ -102,24 +116,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             || event.modifierFlags.contains(.control)
             || event.clickCount > 1
         if requestsMenu {
-            presentMenu()
+            guard !isPreparingMenu else { return }
+            isPreparingMenu = true
+            KopiTooltipPresenter.shared.hideAll()
+            Task { @MainActor in
+                let cards = await recentCopies()
+                // A menu goes on until it is closed. Opened from within a task, everything else that
+                // waits for the main thread would wait for that as well.
+                RunLoop.main.perform { MainActor.assumeIsolated { self.presentMenu(with: cards) } }
+            }
         } else {
             toggle()
         }
     }
 
-    private func presentMenu() {
+    private func presentMenu(with cards: [ClipboardItemSummary]) {
+        isPreparingMenu = false
         guard let button = statusItem.button else { return }
-        KopiTooltipPresenter.shared.hideAll()
         // Let NSStatusItem place and track its own menu. A manual popUp above the
         // button is clamped to the screen and can turn into a clipped, scrolling menu.
-        let menu = makeMenu()
+        let menu = makeMenu(recentCopies: cards)
         menu.delegate = self
         statusItem.menu = menu
         button.performClick(nil)
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        thumbnailTask?.cancel()
         // Restore the ordinary click-to-toggle action after native menu tracking ends.
         statusItem.menu = nil
         statusItem.button?.highlight(false)
@@ -127,7 +150,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Menu
 
-    private func makeMenu() -> NSMenu {
+    func makeMenu(recentCopies cards: [ClipboardItemSummary]) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -140,6 +163,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(openItem)
 
         menu.addItem(.separator())
+
+        addRecentCopies(cards, to: menu)
 
         if isPaused {
             let resume = NSMenuItem(title: "Resume Saving Copies", action: #selector(togglePauseSelected), keyEquivalent: "")
@@ -194,6 +219,51 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return menu
     }
 
+    /// The cards copied last, to have one of them again without opening the panel.
+    private func addRecentCopies(_ cards: [ClipboardItemSummary], to menu: NSMenu) {
+        guard !cards.isEmpty else { return }
+        menu.addItem(.sectionHeader(title: "Recent Copies"))
+        let items = Self.items(for: cards, target: self, action: #selector(recentCopySelected(_:)))
+        items.forEach(menu.addItem)
+        menu.addItem(.separator())
+        // Pictures follow while the menu is open already.
+        thumbnailTask = Task { @MainActor [thumbnail] in
+            for (card, item) in zip(cards, items) where card.kind == .image {
+                guard let picture = await thumbnail(card), !Task.isCancelled else { continue }
+                let scale = min(40 / CGFloat(picture.width), 24 / CGFloat(picture.height))
+                item.image = NSImage(cgImage: picture, size: NSSize(width: CGFloat(picture.width) * scale, height: CGFloat(picture.height) * scale))
+            }
+        }
+    }
+
+    static func items(for cards: [ClipboardItemSummary], target: AnyObject, action: Selector) -> [NSMenuItem] {
+        cards.enumerated().map { index, card in
+            let item = NSMenuItem(title: title(of: card), action: action, keyEquivalent: index < 9 ? "\(index + 1)" : "")
+            item.representedObject = card.id.rawValue
+            item.target = target
+            item.image = ClipboardColor.parse(card.excerpt).map(swatch) ?? AppIcons.menuImage(for: card.sourceApp?.bundleIdentifier)
+                ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+            return item
+        }
+    }
+
+    /// One line, short enough for a menu.
+    static func title(of card: ClipboardItemSummary) -> String {
+        let title = card.displayTitle.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return title.count > 46 ? title.prefix(45).trimmingCharacters(in: .whitespaces) + "…" : title
+    }
+
+    private static func swatch(_ color: ClipboardColor) -> NSImage {
+        NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 4, yRadius: 4)
+            NSColor(srgbRed: CGFloat(color.red) / 255, green: CGFloat(color.green) / 255, blue: CGFloat(color.blue) / 255, alpha: color.alpha).setFill()
+            shape.fill()
+            NSColor.tertiaryLabelColor.setStroke()
+            shape.stroke()
+            return true
+        }
+    }
+
     /// The paste queue, for whoever collects copies without opening the panel.
     private func addQueueItems(to menu: NSMenu) {
         menu.addItem(.separator())
@@ -210,6 +280,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             }
             next.target = self
             menu.addItem(next)
+            let show = NSMenuItem(title: "Show the Paste Queue…", action: #selector(showQueueSelected), keyEquivalent: "")
+            show.target = self
+            menu.addItem(show)
             let clear = NSMenuItem(title: "Empty the Paste Queue", action: #selector(clearQueueSelected), keyEquivalent: "")
             clear.target = self
             menu.addItem(clear)
@@ -261,6 +334,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func pauseForSelected(_ sender: NSMenuItem) { pauseFor(TimeInterval(sender.tag * 60)) }
     @objc private func collectSelected() { queue.setCollects(!queue.queue.collectsCopies) }
     @objc private func pasteNextSelected() { pasteNext() }
+    @objc private func showQueueSelected() { showQueue() }
+    @objc private func recentCopySelected(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        use(ClipboardItemID(rawValue: id))
+    }
     @objc private func clearQueueSelected() { queue.clear() }
     @objc private func recentlyDeletedSelected() { openRecentlyDeleted() }
     @objc private func clearHistorySelected() { clearHistory() }

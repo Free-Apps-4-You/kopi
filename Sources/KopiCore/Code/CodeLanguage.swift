@@ -11,6 +11,8 @@ public enum CodeLanguage: String, Sendable, Codable, CaseIterable, Hashable {
     case shell
     case html
     case xml
+    case css
+    case sql
     case generic
 
     public var displayName: String {
@@ -23,6 +25,8 @@ public enum CodeLanguage: String, Sendable, Codable, CaseIterable, Hashable {
         case .shell: "Shell"
         case .html: "HTML"
         case .xml: "XML"
+        case .css: "CSS"
+        case .sql: "SQL"
         case .generic: "Code"
         }
     }

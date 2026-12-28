@@ -29,14 +29,14 @@ struct CardPreviewBody: View {
         }
     }
 
-    /// A card whose text reads as code keeps the excerpt, monospaced and coloured by
-    /// the cached highlight; every other text card is the ordinary readable excerpt.
+    /// A card whose text reads as code shows its first lines, monospaced and coloured; every
+    /// other text card is the ordinary readable excerpt.
     @ViewBuilder
     private var text: some View {
         if let color = ClipboardColor.parse(item.excerpt) {
             ColorClipView(color: color)
-        } else if let highlight = preview.code {
-            CodeText(text: item.excerpt, highlight: highlight, lineLimit: 6)
+        } else if let code = preview.code {
+            CodeText(text: code.text, highlight: code.highlight, lineLimit: 6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             excerpt(item.excerpt)

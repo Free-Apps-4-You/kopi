@@ -46,6 +46,12 @@ public actor CodeHighlightService {
         return result
     }
 
+    /// What a card shows of `beginning`, the first characters of a text, when it reads as code. The
+    /// language is found the same way as for the whole text, so a card and its preview agree.
+    public func excerpt(of beginning: String, sourceApp: SourceAppInfo? = nil) -> CodeExcerpt? {
+        detector.detect(beginning, sourceApp: sourceApp).map { CodeExcerpt(beginning, language: $0) }
+    }
+
     /// Number of cached outcomes, for tests and diagnostics.
     var cachedEntryCount: Int { storage.count }
 

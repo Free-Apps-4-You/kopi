@@ -13,7 +13,7 @@ extension HistoryStore {
         let assetStore = self.assetStore
         return try await pool.read { db in
             let ids = try String.fetchAll(db, sql: """
-                SELECT id FROM clip_item WHERE kind = 'image' AND recognized_text IS NULL
+                SELECT id FROM clip_item INDEXED BY clip_item_unread_image WHERE kind = 'image' AND recognized_text IS NULL
                 ORDER BY last_copied_at DESC LIMIT ?
                 """, arguments: [skipped.count + 1])
             guard let id = ids.first(where: { !skipped.contains(ClipboardItemID(rawValue: $0)) }) else { return nil }
@@ -53,6 +53,19 @@ extension HistoryStore {
                                arguments: [searchText, folded, row.rowID])
                 try Self.indexSearchText(db, rowID: row.rowID, foldedText: folded)
             }
+            try Self.removeRecognizedTextFromTrash(db)
+        }
+    }
+
+    /// The image that is being read right now, or was when Kopi ended without finishing it.
+    func imageBeingRead() async throws -> ClipboardItemID? {
+        try await pool.read { db in try Self.metadataValue(db, key: .imageBeingRead).map { ClipboardItemID(rawValue: $0) } }
+    }
+
+    func setImageBeingRead(_ itemID: ClipboardItemID?) async throws {
+        try await pool.write { db in
+            if let itemID { try Self.setMetadataValue(db, key: .imageBeingRead, value: itemID.rawValue) }
+            else { try Self.removeMetadataValue(db, key: .imageBeingRead) }
         }
     }
 

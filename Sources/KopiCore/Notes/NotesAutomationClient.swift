@@ -12,7 +12,6 @@ public actor NotesAutomationClient: NotesClient {
         var summary: NotesNoteSummary
         var folderID: NotesFolderID?
         var plainText: String?
-        var bodyHTML: String?
         var inspection: NotesBodyInspection?
         /// Notes reported a change whose body has not been read yet. It is asked for again
         /// until it arrives; the text known so far stays searchable meanwhile.
@@ -160,15 +159,14 @@ public actor NotesAutomationClient: NotesClient {
 
     public func searchNotes(_ query: String, in folderIDs: Set<NotesFolderID>) async throws -> [NotesNoteMetadata] {
         guard state.isConnected else { throw NotesClientError.notConnected }
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        let needles = SearchSyntax.terms(in: query).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
         return notes.values.compactMap { record -> NotesNoteMetadata? in
             let metadata = metadata(for: record)
             guard folderIDs.contains(metadata.folderID) else { return nil }
             let text = [metadata.title, metadata.folderName ?? "", record.summary.isProtected ? "" : record.plainText ?? ""]
                 .joined(separator: "\n")
                 .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            return needle.isEmpty || text.contains(needle) ? metadata : nil
+            return needles.allSatisfy(text.contains) ? metadata : nil
         }.sorted {
             if $0.modificationDate != $1.modificationDate { return $0.modificationDate > $1.modificationDate }
             return $0.id.rawValue < $1.id.rawValue
@@ -314,7 +312,6 @@ public actor NotesAutomationClient: NotesClient {
                 record.folderID = folderID
                 if summary.isProtected {
                     record.plainText = nil
-                    record.bodyHTML = nil
                     record.inspection = nil
                 }
                 updated[summary.id] = record
@@ -361,7 +358,8 @@ public actor NotesAutomationClient: NotesClient {
         )
         guard !record.summary.isProtected else { return record }
         record.plainText = content.plainText
-        record.bodyHTML = content.bodyHTML
+        // The body itself is not kept. Notes with pictures carry them in it, and a large library took
+        // hundreds of megabytes.
         record.inspection = NotesTextCompatibility.inspect(bodyHTML: content.bodyHTML)
         record.needsReading = false
         notes[content.id] = record
@@ -380,7 +378,6 @@ public actor NotesAutomationClient: NotesClient {
         record.folderID = folder ?? record.folderID ?? summary.folderID
         if let content {
             record.plainText = content.plainText
-            record.bodyHTML = content.bodyHTML
             record.inspection = contentIsCurrent ? NotesTextCompatibility.inspect(bodyHTML: content.bodyHTML) : nil
         }
         notes[summary.id] = record

@@ -113,8 +113,9 @@ struct OrganizingStoreTests {
         let pinned = try await insert("p", days: 9, pinned: true), collected = try await insert("c", days: 8, collected: true)
         let oldest = try await insert("1", days: 5), older = try await insert("2", days: 4)
         let newer = try await insert("3", days: 3), newest = try await insert("4", days: 1)
-        #expect(try await store.enforceStorageLimit(10_000).isEmpty)
-        #expect(try await store.enforceStorageLimit(4_100) == [oldest, older])
+        // What is kept for good does not count: four cards of the history fit.
+        #expect(try await store.enforceStorageLimit(4_100).isEmpty)
+        #expect(try await store.enforceStorageLimit(2_100) == [oldest, older])
         #expect(try await store.statistics().storedByteCount <= 4_100)
         // Even an impossible limit leaves what the user keeps, and the last copy.
         #expect(try await store.enforceStorageLimit(1) == [newer])
@@ -278,7 +279,7 @@ struct TextToolTests {
     @Test("Tracking is taken out of links and nothing else changes", arguments: [
         ("https://example.com/a?utm_source=x&id=7&fbclid=abc#part", "https://example.com/a?id=7#part"),
         ("https://example.com/?utm_medium=mail", "https://example.com/"),
-        ("See https://a.com/?gclid=1 and https://b.com/?q=a%20b&UTM_Campaign=z.", "See https://a.com/ and https://b.com/?q=a%20b"),
+        ("See https://a.com/?gclid=1 and https://b.com/?q=a%20b&UTM_Campaign=z.", "See https://a.com/ and https://b.com/?q=a%20b."),
         ("https://example.com/?a=1&b", "https://example.com/?a=1&b"), ("utm_source=kept", "utm_source=kept")
     ])
     func tracking(text: String, expected: String) throws {
@@ -322,10 +323,10 @@ struct TextToolTests {
 
     @Test("Markdown becomes formatted text", arguments: [
         ("# Title #", "<h1>Title</h1>"), ("a **b** *c* `d<e>` ~~f~~", "<p>a <strong>b</strong> <em>c</em> <code>d&lt;e&gt;</code> <s>f</s></p>"),
-        ("- one\n- two\n  - deep\n- three", "<ul><li>one</li><li>two</li><ul><li>deep</li></ul><li>three</li></ul>"),
+        ("- one\n- two\n  - deep\n- three", "<ul><li>one</li><li>two<ul><li>deep</li></ul></li><li>three</li></ul>"),
         ("1. a\n2. b", "<ol><li>a</li><li>b</li></ol>"), ("- [ ] open\n- [x] done", "<ul><li>☐ open</li><li>☑ done</li></ul>"),
         ("> quoted\n> more", "<blockquote><p>quoted more</p></blockquote>"), ("```swift\nlet a = 1 < 2\n```", "<pre><code>let a = 1 &lt; 2</code></pre>"),
-        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>"),
+        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "<table><tr><th>a</th><th align=\"center\">b</th></tr><tr><td>1</td><td align=\"center\">2</td></tr></table>"),
         ("[Kopi](https://example.com/?a=1&b=2)", "<p><a href=\"https://example.com/?a=1&amp;b=2\">Kopi</a></p>"),
         ("snake_case_name and 2 * 3 * 4", "<p>snake_case_name and 2 * 3 * 4</p>"), ("---", "<hr>"), ("**open", "<p>**open</p>"), ("***both***", "<p><strong><em>both</em></strong></p>")
     ])

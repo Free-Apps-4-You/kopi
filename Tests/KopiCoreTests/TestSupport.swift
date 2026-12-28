@@ -46,6 +46,20 @@ final class TempWorkspace: @unchecked Sendable {
     }
 }
 
+/// Preferences that only live as long as the test. A suite of its own leaves a file in the
+/// Library of whoever runs the tests, also after it was emptied.
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+
+    init() { super.init(suiteName: nil)! }
+
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values[key] = nil }
+    override func removePersistentDomain(forName name: String) { values = [:] }
+}
+
 /// Copier that records what it copied, and can fail or stall on demand.
 actor RecordingAssetCopier: AssetFileCopying {
     private(set) var copiedSources: [String] = []

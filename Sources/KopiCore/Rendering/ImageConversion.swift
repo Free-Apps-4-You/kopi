@@ -46,8 +46,10 @@ public enum ImageConversion: String, Sendable, Hashable, CaseIterable, Identifia
         guard let destination = CGImageDestinationCreateWithData(output, kind.pasteboardType as CFString, 1, nil) else {
             throw ThumbnailError.generationFailed(url.path)
         }
-        CGImageDestinationAddImage(destination, self == .jpeg ? try Self.onWhite(image) : image,
-                                   [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        var written: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+        // Without its resolution a screenshot of a Retina display is pasted at twice its size.
+        for key in [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] { written[key] = properties[key] }
+        CGImageDestinationAddImage(destination, self == .jpeg ? try Self.onWhite(image) : image, written as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw ThumbnailError.generationFailed(url.path) }
         return Result(data: output as Data, kind: kind)
     }

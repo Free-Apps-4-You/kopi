@@ -123,6 +123,8 @@ struct CardMark: View {
 
 /// Every focused card uses the macOS close affordance in the same top-left position.
 struct PreviewCloseBar: View {
+    /// What there is to know about the content, at the other end of the bar.
+    var facts: String?
     let close: () -> Void
     var body: some View {
         HStack {
@@ -142,7 +144,16 @@ struct PreviewCloseBar: View {
             .buttonStyle(KopiPressStyle())
             .accessibilityLabel("Close preview")
             .kopiTooltip("Close preview (Esc)")
-            Spacer()
-        }.frame(height: 20)
+            Spacer(minLength: 8)
+            if let facts {
+                Text(facts)
+                    .font(.system(size: 10.5, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(KopiTheme.secondaryText)
+                    .lineLimit(1).truncationMode(.tail)
+                    .transition(.opacity)
+            }
+        }
+        .frame(height: 20)
+        .animation(.easeOut(duration: 0.12), value: facts)
     }
 }

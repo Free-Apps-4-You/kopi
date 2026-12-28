@@ -18,7 +18,8 @@ struct ImageCaptureRegressionTests {
         try bytes.write(to: file)
         let capture = try await harness.processor.insertion(from: fileSnapshot([file]), origin: .external(changeCount: 12))
         #expect(capture.kind == .image)
-        #expect(capture.fileReferences.isEmpty)
+        // Only the name and the address; the picture itself is Kopi's own.
+        #expect(capture.fileReferences.map(\.displayName) == ["clipboard_image.png"] && capture.fileReferences.first?.snapshot == nil)
         let saved = try await harness.workspace.store.insert(capture)
         try FileManager.default.removeItem(at: file)
         let asset = try #require(capture.assets.first)
@@ -82,10 +83,10 @@ struct ImageCaptureRegressionTests {
         let privateURL = URL(fileURLWithPath: "/Users/example/Library/Containers/com.example.other/Data/export/image.png")
         let fileOnly = fileSnapshot([privateURL])
         #expect(CaptureProcessor.isPrivateAppStorage(privateURL))
-        #expect(CaptureProcessor.kind(of: fileOnly) == .image)
-        await #expect(throws: CaptureProcessorError.imageDataUnavailable) {
-            try await harness.processor.insertion(from: fileOnly, origin: .external(changeCount: 12))
-        }
+        // Without the picture itself it is kept as a file, whose size nobody looked up.
+        #expect(CaptureProcessor.kind(of: fileOnly) == .files)
+        let reference = try await harness.processor.insertion(from: fileOnly, origin: .external(changeCount: 12)).fileReferences.first
+        #expect(reference?.path == privateURL.path && reference?.byteSize == nil)
         let supplied = PasteboardSnapshot(changeCount: 12, items: fileOnly.items + [imageItem(pngData())])
         let image = try await harness.processor.insertion(from: supplied, origin: .external(changeCount: 12))
         #expect(image.kind == .image)

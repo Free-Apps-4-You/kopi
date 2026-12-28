@@ -69,6 +69,13 @@ public protocol PasteboardLifecycleObservation: Sendable {
 public protocol FrontmostAppProviding: Sendable {
     /// The frontmost application, or `nil` when the system cannot say.
     func frontmostApp() -> SourceAppInfo?
+    /// The application that is known to have made a generation of the clipboard, whichever is in front
+    /// by the time it is noticed.
+    func knownSource(of changeCount: Int) -> SourceAppInfo?
+}
+
+public extension FrontmostAppProviding {
+    func knownSource(of changeCount: Int) -> SourceAppInfo? { nil }
 }
 
 /// Applications Kopi must not capture from.

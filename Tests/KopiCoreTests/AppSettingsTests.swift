@@ -57,6 +57,16 @@ struct HotkeyTests {
         #expect(HotkeyDefinition(keyCode: 56, modifiers: [.command], keyLabel: "").isValid == false)
         #expect(HotkeyDefinition(keyCode: 11, modifiers: [.command], keyLabel: "B").isValid)
     }
+
+    @Test("A shortcut every application needs cannot be chosen, and one from before that rule keeps working")
+    func reserved() throws {
+        let copy = HotkeyDefinition(keyCode: 8, modifiers: [.command], keyLabel: "C")
+        #expect(copy.isReserved)
+        var settings = KopiSettings()
+        settings.hotkey = copy
+        let stored = try JSONDecoder().decode(KopiSettings.self, from: JSONEncoder().encode(settings))
+        #expect(stored.activeHotkey == copy)
+    }
 }
 
 @Suite("Panel key bindings")
@@ -203,13 +213,7 @@ struct PanelKeyBindingsTests {
 @Suite("Settings store")
 @MainActor
 struct KopiSettingsStoreTests {
-    /// Suite with a unique name, removed again when the test ends.
-    private func withDefaults(_ body: (UserDefaults) -> Void) {
-        let name = "kopi.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name) ?? .standard
-        defer { defaults.removePersistentDomain(forName: name) }
-        body(defaults)
-    }
+    private func withDefaults(_ body: (UserDefaults) -> Void) { body(MemoryDefaults()) }
 
     @Test("Defaults match the design")
     func defaults() {

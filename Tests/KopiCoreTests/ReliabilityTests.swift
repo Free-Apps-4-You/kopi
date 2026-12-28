@@ -432,9 +432,7 @@ struct ReliabilityTests {
 
     @Test("One unreadable setting does not throw away the others, such as excluded apps")
     @MainActor func unreadableSettingKeepsTheRest() throws {
-        let suite = "kopi-reliability-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let json = #"{"appearance":"sepia","excludedApplications":["com.example.bank"],"usesCompactCards":true}"#
         defaults.set(Data(json.utf8), forKey: KopiSettingsStore.storageKey)
         let restored = KopiSettingsStore(defaults: defaults).settings

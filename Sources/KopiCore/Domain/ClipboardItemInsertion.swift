@@ -50,6 +50,8 @@ public struct ClipboardItemInsertion: Sendable, Hashable {
     public var origin: CopyOrigin
     public var capturedAt: Date
     public var destination: CaptureDestination
+    /// What was read in an image already; `nil` when nobody has looked yet.
+    public var recognizedText: String?
 
     public init(
         id: ClipboardItemID = ClipboardItemID(),
@@ -62,7 +64,8 @@ public struct ClipboardItemInsertion: Sendable, Hashable {
         sourceApp: SourceAppInfo? = nil,
         origin: CopyOrigin = .external(changeCount: 0),
         capturedAt: Date = Date(),
-        destination: CaptureDestination = .history
+        destination: CaptureDestination = .history,
+        recognizedText: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -75,6 +78,7 @@ public struct ClipboardItemInsertion: Sendable, Hashable {
         self.origin = origin
         self.capturedAt = capturedAt
         self.destination = destination
+        self.recognizedText = recognizedText
     }
 
     /// A brand-new, still empty card on the collection shelf, as the New Item action

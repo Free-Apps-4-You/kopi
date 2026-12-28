@@ -1,7 +1,7 @@
 import Foundation
 
-/// The most room stored cards may take. The oldest cards make way first; pinned and collected
-/// ones always stay.
+/// The most room the history may take. The oldest cards make way first. Pinned and collected ones
+/// always stay and do not count.
 public enum StorageLimit: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
     case unlimited, quarterGigabyte, halfGigabyte, oneGigabyte, fiveGigabytes
 

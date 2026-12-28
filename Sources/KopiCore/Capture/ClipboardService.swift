@@ -65,11 +65,25 @@ public actor ClipboardService {
     private let pollInterval: Duration
     private var excludedApplications: ExcludedApplications
     private var skipsConfidentialCopies = true
+    private var rules = CaptureRules()
     /// The generation Kopi wrote itself. Set in the same step as the write, so no tick
     /// can run in between and mistake the write for a copy made elsewhere.
     private var ownCopy: OwnCopyState?
     /// Frontmost application at the previous tick, kept only while apps are excluded.
     private var previousFrontmostApp: SourceAppInfo?
+    /// Which apps were in front when a new generation was first noticed.
+    private struct Sighting {
+        let changeCount: Int
+        let app: SourceAppInfo?
+        /// At the look before.
+        let earlierApp: SourceAppInfo?
+    }
+    private var sighting: Sighting?
+    /// A generation that was still being written when it was looked at, and how often that was.
+    private var unfinished: (changeCount: Int, looks: Int)?
+    /// Looks after which a generation is taken as it is: three seconds. An application may well
+    /// leave the pasteboard empty.
+    private static let patience = 12
 
     /// The generation of a password Kopi copied, until it is cleared.
     private var confidentialChangeCount: Int?
@@ -184,6 +198,10 @@ public actor ClipboardService {
         skipsConfidentialCopies = skips
     }
 
+    /// What a copy must not contain to be saved by itself. Something the user adds on purpose is
+    /// not held against these rules.
+    public func setRules(_ rules: CaptureRules) { self.rules = rules }
+
     /// Clears a denied-access block — after the user allowed Kopi in System Settings —
     /// and resumes reading.
     public func clearAccessBlock() async {
@@ -220,8 +238,14 @@ public actor ClipboardService {
         let outcome = await performTick(now: now)
         lastOutcome = outcome
         await publish()
-        if case .captured(_, let result) = outcome {
+        switch outcome {
+        case .captured(_, let result):
             await publishCapture(result.summary, at: now)
+            await status?.applyFailure(nil)
+        case .failed(_, let reason):
+            await status?.applyFailure(reason)
+        default:
+            break
         }
         return outcome
     }
@@ -233,9 +257,19 @@ public actor ClipboardService {
         if isCaptureDisabled { return .paused(.captureDisabled) }
 
         let changeCount = pasteboard.changeCount
-        guard changeCount != rememberedChangeCount, changeCount != skippedChangeCount else {
-            if !excludedApplications.isEmpty { previousFrontmostApp = frontmostApp.frontmostApp() }
-            return .unchanged(changeCount: changeCount)
+        // Every tick looks at it, also those that find nothing new: otherwise an excluded app that
+        // was in front some time ago would still be taken for the source of the next copy.
+        let earlierApp = previousFrontmostApp
+        if !excludedApplications.isEmpty { previousFrontmostApp = frontmostApp.frontmostApp() }
+        guard changeCount != rememberedChangeCount, changeCount != skippedChangeCount else { return .unchanged(changeCount: changeCount) }
+        // It can take several looks until a copy is complete, and somebody may be in another app by
+        // then. The copy comes from one that was in front when it was first noticed, or just before.
+        if sighting?.changeCount != changeCount {
+            // A pre-launch copy has no trustworthy source. Never attribute it to the
+            // app that happens to be frontmost when Kopi starts.
+            let app = launchImportChangeCount == changeCount ? nil
+                : frontmostApp.knownSource(of: changeCount) ?? previousFrontmostApp ?? frontmostApp.frontmostApp()
+            sighting = Sighting(changeCount: changeCount, app: app, earlierApp: earlierApp)
         }
 
         if let ownCopy, ownCopy.changeCount == changeCount {
@@ -243,22 +277,28 @@ public actor ClipboardService {
             return .ownCopy(itemID: ownCopy.itemID, changeCount: changeCount)
         }
 
-        // A pre-launch copy has no trustworthy source. Never attribute it to the
-        // app that happens to be frontmost when Kopi starts.
-        let sourceApp = launchImportChangeCount == changeCount ? nil : frontmostApp.frontmostApp()
-        // The copy happened at some point since the previous tick, so an excluded app that
-        // was in front then may be where it came from.
-        let earlierApp = previousFrontmostApp
-        if !excludedApplications.isEmpty { previousFrontmostApp = sourceApp }
-        guard !excludedApplications.excludes(sourceApp), !excludedApplications.excludes(earlierApp) else {
-            rememberedChangeCount = changeCount
-            return .excludedApp(changeCount: changeCount)
+        // Copying means clearing the pasteboard and then filling it, and a large picture takes a
+        // while. Whoever looks in between finds nothing, and must not take that for the copy.
+        if pasteboard.isEmpty, isStillBeingWritten(changeCount) { return .rejectedSnapshot(changeCount: changeCount) }
+
+        let sourceApp: SourceAppInfo?
+        if pasteboard.isFromAnotherDevice {
+            sourceApp = .anotherDevice
+        } else {
+            sourceApp = sighting?.app
+            // The copy happened at some point since the previous tick, so an excluded app that
+            // was in front then may be where it came from.
+            guard !excludedApplications.excludes(sourceApp), !excludedApplications.excludes(sighting?.earlierApp) else {
+                rememberedChangeCount = changeCount
+                return .excludedApp(changeCount: changeCount)
+            }
         }
         if skipsConfidentialCopies, pasteboard.isConfidential {
             rememberedChangeCount = changeCount
             return .confidential(changeCount: changeCount)
         }
 
+        let offered = pasteboard.offeredTypes
         let snapshot: PasteboardSnapshot
         do {
             snapshot = try pasteboard.readSnapshot()
@@ -269,8 +309,17 @@ public actor ClipboardService {
         }
 
         // The checks above looked at one generation. Newer content has to pass them too.
-        guard snapshot.changeCount == changeCount else { return .rejectedSnapshot(changeCount: snapshot.changeCount) }
+        let settled = pasteboard.changeCount
+        guard snapshot.changeCount == changeCount, settled == changeCount else { return .rejectedSnapshot(changeCount: settled) }
+        // The flavours of a copy may arrive one after another, and so may the mark on a password.
+        if skipsConfidentialCopies, pasteboard.isConfidential {
+            rememberedChangeCount = changeCount
+            return .confidential(changeCount: changeCount)
+        }
+        if pasteboard.offeredTypes != offered, isStillBeingWritten(changeCount) { return .rejectedSnapshot(changeCount: changeCount) }
 
+        // From here on the snapshot is a complete copy. It is kept even when the user copies
+        // something else meanwhile, which the next tick picks up.
         let insertion: ClipboardItemInsertion
         do {
             insertion = try await processor.insertion(
@@ -287,23 +336,42 @@ public actor ClipboardService {
             return .failed(changeCount: snapshot.changeCount, reason: Self.describe(error))
         }
 
-        let settled = pasteboard.changeCount
-        guard settled == snapshot.changeCount else {
-            // The clipboard moved while the snapshot was being prepared, so what was
-            // extracted no longer describes it. Remember the read generation only, and
-            // let the next tick pick up the newer content.
+        // A link may have a harmless title, and a file says what it is by its name.
+        if ([insertion.text, insertion.url?.absoluteString] + insertion.fileReferences.map(\.displayName)).contains(where: rules.excludes) {
             rememberedChangeCount = snapshot.changeCount
             await store.discard(insertion)
-            return .rejectedSnapshot(changeCount: settled)
+            return .ruledOut(changeCount: snapshot.changeCount)
         }
 
+        rememberedChangeCount = changeCount
+        // The last look before anything is stored for good.
+        if skipsConfidentialCopies, pasteboard.changeCount == changeCount, pasteboard.isConfidential {
+            await store.discard(insertion)
+            return .confidential(changeCount: changeCount)
+        }
         do {
-            let result = try await store.insert(insertion)
-            rememberedChangeCount = settled
-            return .captured(insertion, result)
+            await storeFurtherPictures(of: snapshot, besides: insertion)
+            return .captured(insertion, try await store.insert(insertion))
         } catch {
-            rememberedChangeCount = settled
-            return .failed(changeCount: settled, reason: Self.describe(error))
+            return .failed(changeCount: changeCount, reason: Self.describe(error))
+        }
+    }
+
+    private func isStillBeingWritten(_ changeCount: Int) -> Bool {
+        let looks = unfinished?.changeCount == changeCount ? (unfinished?.looks ?? 0) + 1 : 1
+        unfinished = (changeCount, looks)
+        return looks <= Self.patience
+    }
+
+    /// Several pictures copied at once become a card each. The last goes in first, so that they
+    /// stand in the history in the order they were copied in.
+    private func storeFurtherPictures(of snapshot: PasteboardSnapshot, besides first: ClipboardItemInsertion) async {
+        guard first.kind == .image, snapshot.items.count > 1 else { return }
+        let pictures = snapshot.items.filter { CaptureProcessor.imageFlavour(in: PasteboardSnapshot(changeCount: 0, items: [$0])) != nil }
+        for item in pictures.dropFirst().reversed() {
+            guard let insertion = try? await processor.insertion(from: PasteboardSnapshot(changeCount: snapshot.changeCount, items: [item]),
+                                                                 sourceApp: first.sourceApp, origin: first.origin, capturedAt: first.capturedAt) else { continue }
+            _ = try? await store.insert(insertion)
         }
     }
 
@@ -367,6 +435,8 @@ public actor ClipboardService {
     @discardableResult
     public func copyCard(_ itemID: ClipboardItemID) async throws -> CardCopy {
         let content = try await writableContent(of: itemID)
+        // Something else was chosen while a large picture was being read.
+        try Task.checkCancellation()
         let state = try await write(content.request, itemID: itemID)
         return CardCopy(state: state, copiedFileCount: content.fileCount, missingFileNames: content.missing)
     }
@@ -415,7 +485,7 @@ public actor ClipboardService {
     /// is not handed out.
     public func currentText() async -> String? {
         guard let snapshot = try? await readSnapshotForUser() else { return nil }
-        return CaptureProcessor.plainText(in: snapshot) ?? CaptureProcessor.urlString(in: snapshot)
+        return CaptureProcessor.text(in: snapshot)
     }
 
     /// Puts only the text of a stored card on the pasteboard, without its formatting.
@@ -427,6 +497,20 @@ public actor ClipboardService {
         guard let text = detail.pasteableText else { throw ClipboardServiceError.nothingToWrite(itemID) }
         let result = try transform.map { try $0.apply(to: text) } ?? text
         return try await write(Self.plainTextRequest(result), itemID: itemID)
+    }
+
+    /// Leaves only the text of what is on the pasteboard now, and reports whether there was any.
+    /// Copied files become their paths.
+    ///
+    /// A copy marked as confidential is not touched, whatever the settings say: writing it again
+    /// would take the mark off.
+    public func removeFormatting() async throws -> Bool {
+        guard !pasteboard.isConfidential else { throw ClipboardServiceError.confidentialContent }
+        let snapshot = try await readSnapshotForUser()
+        let paths = CaptureProcessor.fileURLs(in: snapshot).map(\.path)
+        guard let text = paths.isEmpty ? CaptureProcessor.text(in: snapshot) : paths.joined(separator: "\n") else { return false }
+        _ = try await write(Self.plainTextRequest(text))
+        return true
     }
 
     /// Puts plain text on the pasteboard as Kopi's own copy.
@@ -535,6 +619,9 @@ public actor ClipboardService {
             return (PasteboardWriteRequest(items: items), items.count, missing)
         case .text, .richText, .link, .image:
             var flavours: [PasteboardFlavour] = []
+            if let file = detail.fileReferences.first?.url, !CaptureProcessor.isPrivateAppStorage(file), FileManager.default.fileExists(atPath: file.path) {
+                flavours.append(PasteboardFlavour(type: ClipboardRepresentationKind.fileURL.pasteboardType, string: file.absoluteString))
+            }
             for representation in detail.representations {
                 guard let data = try await payload(of: representation) else { continue }
                 flavours.append(PasteboardFlavour(type: representation.kind.pasteboardType, data: data))

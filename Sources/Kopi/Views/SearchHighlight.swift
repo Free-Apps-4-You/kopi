@@ -1,23 +1,27 @@
 import SwiftUI
+import KopiCore
 
 /// Marks what a search matched in the text of a card.
 enum SearchHighlight {
-    /// `text` with every match of `query` marked, or `nil` when there is nothing to mark.
-    /// Matching ignores case and accents, as the search itself does.
+    /// `text` with every match of each word of `query` marked, or `nil` when there is nothing to
+    /// mark. Matching ignores case and accents, as the search itself does.
     static func marked(_ text: String, query: String) -> AttributedString? {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
         var result = AttributedString(text)
-        var start = text.startIndex
         var found = false
-        while start < text.endIndex,
-              let match = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: start..<text.endIndex),
-              !match.isEmpty {
-            if let range = Range(match, in: result) {
-                result[range].backgroundColor = KopiTheme.accent.opacity(0.28)
-                found = true
+        // Typographic quotes and dashes count as the plain ones, which are just as long.
+        let searched = ClipboardSearchText.withPlainPunctuation(text) as NSString
+        for term in SearchSyntax.terms(in: query).map(ClipboardSearchText.withPlainPunctuation) {
+            var start = 0
+            while start < searched.length {
+                let match = searched.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: NSRange(location: start, length: searched.length - start))
+                guard match.length > 0 else { break }
+                if let range = Range(match, in: result) {
+                    result[range].backgroundColor = KopiTheme.accent.opacity(0.28)
+                    found = true
+                }
+                start = NSMaxRange(match)
             }
-            start = match.upperBound
         }
         return found ? result : nil
     }

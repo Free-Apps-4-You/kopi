@@ -8,7 +8,10 @@ struct PasswordsTabView: View {
     @ObservedObject var model: PasswordsViewModel
     let query: String
     @StateObject private var deleteCandidate = PanelState<PasswordRecord?>(nil)
-    private var filtered: [PasswordRecord] { model.records.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) } }
+    private var filtered: [PasswordRecord] {
+        let terms = SearchSyntax.terms(in: query)
+        return terms.isEmpty ? model.records : model.records.filter { SearchSyntax.matches($0.title, terms: terms) }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.needsKeyMigration {
@@ -201,6 +204,8 @@ private struct PasswordComposerForm: View {
                 }.frame(width: 380)
             }
         }
+        // Next turn, when the fields are in the window. The search field has the keyboard until then.
+        .onAppear { DispatchQueue.main.async { focusedField = .title } }
     }
     private func field(_ key: WritableKeyPath<PasswordsViewModel.Draft, String>) -> Binding<String> {
         Binding(get: { model.draft?[keyPath: key] ?? "" }, set: { model.draft?[keyPath: key] = $0 })

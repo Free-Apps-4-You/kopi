@@ -112,6 +112,10 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     public var skipsConfidentialCopies: Bool
     /// Bundle identifiers excluded from capture.
     public var excludedApplications: [String]
+    /// Leaves out copies with the number of a payment card.
+    public var skipsCardNumbers: Bool
+    /// Words, or expressions between slashes, that keep a copy from being saved.
+    public var ignoredTexts: [String]
     /// Apple Notes folders included in the Notes tab.
     public var notesFolderIDs: [String]
     /// Distinguishes first-run defaults from deliberately excluding every folder.
@@ -121,6 +125,10 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     public var pastesDirectly: Bool
     /// Pastes the next card of the paste queue.
     public var pasteQueueHotkey: HotkeyDefinition
+    /// Takes the formatting off the clipboard and pastes it. Switched on by the user: it takes a
+    /// shortcut away from every other application.
+    public var isPlainPasteEnabled: Bool
+    public var plainPasteHotkey: HotkeyDefinition
     public var radialOptions: RadialOptions
     /// Reads the text in copied images on this Mac, so they can be searched.
     public var searchesImageText: Bool
@@ -129,6 +137,8 @@ public struct KopiSettings: Sendable, Hashable, Codable {
 
     /// ⌃⌥V, next to the shortcut that opens Kopi.
     public static let defaultPasteQueueHotkey = HotkeyDefinition(keyCode: 9, modifiers: [.control, .option], keyLabel: "V")
+    /// ⌃⌥⌘V, beside the other two.
+    public static let defaultPlainPasteHotkey = HotkeyDefinition(keyCode: 9, modifiers: [.control, .option, .command], keyLabel: "V")
 
     public init(
         radialEnabled: Bool = true,
@@ -148,10 +158,14 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         capturesClipboardOnLaunch: Bool = false,
         skipsConfidentialCopies: Bool = true,
         excludedApplications: [String] = [],
+        skipsCardNumbers: Bool = false,
+        ignoredTexts: [String] = [],
         notesFolderIDs: [String] = [],
         notesFoldersConfigured: Bool = false,
         pastesDirectly: Bool = false,
         pasteQueueHotkey: HotkeyDefinition = KopiSettings.defaultPasteQueueHotkey,
+        isPlainPasteEnabled: Bool = false,
+        plainPasteHotkey: HotkeyDefinition = KopiSettings.defaultPlainPasteHotkey,
         radialOptions: RadialOptions = .default,
         searchesImageText: Bool = true,
         storageLimit: StorageLimit = .unlimited,
@@ -174,10 +188,14 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         self.capturesClipboardOnLaunch = capturesClipboardOnLaunch
         self.skipsConfidentialCopies = skipsConfidentialCopies
         self.excludedApplications = excludedApplications
+        self.skipsCardNumbers = skipsCardNumbers
+        self.ignoredTexts = ignoredTexts
         self.notesFolderIDs = notesFolderIDs
         self.notesFoldersConfigured = notesFoldersConfigured || !notesFolderIDs.isEmpty
         self.pastesDirectly = pastesDirectly
         self.pasteQueueHotkey = pasteQueueHotkey
+        self.isPlainPasteEnabled = isPlainPasteEnabled
+        self.plainPasteHotkey = plainPasteHotkey
         self.radialOptions = radialOptions
         self.searchesImageText = searchesImageText
         self.storageLimit = storageLimit
@@ -211,10 +229,14 @@ public struct KopiSettings: Sendable, Hashable, Codable {
         capturesClipboardOnLaunch = value(.capturesClipboardOnLaunch, default: defaults.capturesClipboardOnLaunch)
         skipsConfidentialCopies = value(.skipsConfidentialCopies, default: defaults.skipsConfidentialCopies)
         excludedApplications = value(.excludedApplications, default: [])
+        skipsCardNumbers = value(.skipsCardNumbers, default: defaults.skipsCardNumbers)
+        ignoredTexts = value(.ignoredTexts, default: [])
         notesFolderIDs = value(.notesFolderIDs, default: [])
         notesFoldersConfigured = value(.notesFoldersConfigured, default: !notesFolderIDs.isEmpty)
         pastesDirectly = value(.pastesDirectly, default: defaults.pastesDirectly)
         pasteQueueHotkey = value(.pasteQueueHotkey, default: defaults.pasteQueueHotkey)
+        isPlainPasteEnabled = value(.isPlainPasteEnabled, default: defaults.isPlainPasteEnabled)
+        plainPasteHotkey = value(.plainPasteHotkey, default: defaults.plainPasteHotkey)
         radialOptions = value(.radialOptions, default: defaults.radialOptions)
         searchesImageText = value(.searchesImageText, default: defaults.searchesImageText)
         storageLimit = value(.storageLimit, default: defaults.storageLimit)
@@ -242,6 +264,14 @@ public struct KopiSettings: Sendable, Hashable, Codable {
     public var activeHotkey: HotkeyDefinition? {
         isHotkeyEnabled && hotkey.isValid ? hotkey : nil
     }
+
+    /// The shortcut that pastes without formatting, or `nil` while it is switched off.
+    public var activePlainPasteHotkey: HotkeyDefinition? {
+        isPlainPasteEnabled && plainPasteHotkey.isValid ? plainPasteHotkey : nil
+    }
+
+    /// What copies must not contain, in the form ``ClipboardService`` takes.
+    public var captureRules: CaptureRules { CaptureRules(skipsCardNumbers: skipsCardNumbers, ignoredTexts: ignoredTexts) }
 
     /// Applications excluded from capture, in the form ``ClipboardService`` takes.
     public var exclusion: ExcludedApplications {

@@ -35,7 +35,7 @@ struct RecentlyDeletedView: View {
                 }
             }
         }
-        .alert("Delete \(model.items.count) card\(model.items.count == 1 ? "" : "s") for good?", isPresented: $isConfirming.value) {
+        .alert("Delete \(model.totalCount) card\(model.totalCount == 1 ? "" : "s") for good?", isPresented: $isConfirming.value) {
             Button("Delete", role: .destructive) { Task { await model.empty() } }
             Button("Cancel", role: .cancel) {}
         } message: { Text("They cannot be brought back after this.") }
@@ -43,8 +43,9 @@ struct RecentlyDeletedView: View {
     }
 
     private var explanation: String {
-        retention == .none ? "Cards are only kept for a moment. You can change this in Settings → History."
+        let rule = retention == .none ? "Cards are only kept for a moment. You can change this in Settings → History."
             : "Cards stay here for \(retention.displayName), then they are removed for good."
+        return model.totalCount > model.items.count ? "\(rule) These are the last \(model.items.count) of \(model.totalCount.formatted())." : rule
     }
 
     private func row(_ item: DeletedClipboardItem) -> some View {

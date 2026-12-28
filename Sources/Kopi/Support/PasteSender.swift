@@ -24,9 +24,15 @@ struct PasteSender {
     /// other application would see a different shortcut.
     func paste() async -> Bool {
         guard isAllowed() else { return false }
-        for _ in 0..<60 where modifiersAreDown() { try? await Task.sleep(for: .milliseconds(20)) }
+        await waitForKeys(for: .milliseconds(1200))
         guard !modifiersAreDown() else { return false }
         return post()
+    }
+
+    /// Returns once ⌘, ⌥, ⌃ and ⇧ are up, or after `patience`.
+    func waitForKeys(for patience: Duration = .seconds(8)) async {
+        let end = ContinuousClock.now.advanced(by: patience)
+        while modifiersAreDown(), ContinuousClock.now < end, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     private static func postCommandV() -> Bool {

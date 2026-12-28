@@ -126,7 +126,12 @@ public enum PanelGeometry {
     /// displays of different heights.
     public static func displayIndex(containing point: CGPoint, in displays: [PanelDisplayGeometry]) -> Int? {
         guard !displays.isEmpty else { return nil }
-        if let index = displays.firstIndex(where: { $0.frame.contains(point) }) {
+        // The pointer in the topmost row reports the upper edge itself, which `CGRect.contains`
+        // leaves out, and which is the lowest row of a display standing above this one.
+        if let index = displays.firstIndex(where: { display in
+            let frame = display.frame
+            return point.x >= frame.minX && point.x < frame.maxX && point.y > frame.minY && point.y <= frame.maxY
+        }) {
             return index
         }
         return displays.indices.min { left, right in

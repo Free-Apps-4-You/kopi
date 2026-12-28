@@ -57,10 +57,44 @@ enum KopiApplication {
     private static let delegate = AppDelegate()
 
     static func run() {
-        let application = NSApplication.shared
+        let application = KopiMainApplication.shared
         application.delegate = delegate
         application.setActivationPolicy(.accessory)
         application.run()
+    }
+}
+
+/// Keeps the text fields of Kopi and its capture service from using the clipboard at once.
+final class KopiMainApplication: NSApplication {
+    /// The keys of X, C and V, wherever the keyboard layout has those letters.
+    private static let clipboardKeyCodes: Set<UInt16> = [7, 8, 9]
+    /// Called after text was copied in one of the windows, with ⌘C or from a menu.
+    var didCopyText: (@MainActor () -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        // The menu asks the clipboard already to find out whether ⌘V would do anything.
+        guard event.type == .keyDown, event.modifierFlags.contains(.command),
+              Self.clipboardKeyCodes.contains(event.keyCode) || ["x", "c", "v"].contains(event.charactersIgnoringModifiers?.lowercased()) else {
+            return super.sendEvent(event)
+        }
+        PasteboardGate.shared.passOnMain { super.sendEvent(event) }
+    }
+
+    override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {
+        switch action {
+        case #selector(NSText.copy(_:)), #selector(NSText.cut(_:)):
+            var hasCopied = false
+            let isDone = PasteboardGate.shared.passOnMain(copyingTo: .general, didCopy: { changeCount in
+                hasCopied = true
+                KeyboardOwner.shared.ownCopy = changeCount
+            }) { super.sendAction(action, to: target, from: sender) }
+            if hasCopied { didCopyText?() }
+            return isDone
+        case #selector(NSText.paste(_:)), #selector(NSTextView.pasteAsPlainText(_:)), #selector(NSTextView.pasteAsRichText(_:)):
+            return PasteboardGate.shared.passOnMain { super.sendAction(action, to: target, from: sender) }
+        default:
+            return super.sendAction(action, to: target, from: sender)
+        }
     }
 }
 
@@ -75,11 +109,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var radialController: RadialController?
     private var hover: HoverRevealMonitor?
     private var pasteQueueHotKey: GlobalHotKey?
+    private let plainPasteHotKey = GlobalHotKey(identifier: 4)
+    private var isPastingPlain = false
+    private var refusedHotkey: HotkeyDefinition?
     private var pasteQueueSubscription: AnyCancellable?
     private var pauseTimer: Task<Void, Never>?
     private let toast = PanelToastController()
     private var settingsSubscription: AnyCancellable?
     private var captureSubscription: AnyCancellable?
+    /// A `kopi://` address that arrived before there was a history to show, which is how it goes
+    /// when the address is what started Kopi.
+    private var pendingLink: KopiLink?
+    private var canShowHistory = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -142,6 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.prepare()
         radialController = RadialController(store: environment.store, service: environment.service, previews: environment.previews, panel: panelController)
         environment.showRadial = { [weak radialController] in radialController?.show() }
+        panelController.willOpen = { [weak radialController] in radialController?.makeWay() }
+        (NSApp as? KopiMainApplication)?.didCopyText = { [weak panelController] in panelController?.textWasCopied() }
         let settingsWindowController = SettingsWindowController(environment: environment)
         let hotKey = GlobalHotKey()
         let hover = HoverRevealMonitor()
@@ -165,8 +208,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 environment?.settings.update { $0.isCapturePaused ? $0.resumeCapture() : $0.pauseCapture() }
             },
             pauseFor: { [weak environment] duration in environment?.settings.update { $0.pauseCapture(for: duration) } },
+            recentCopies: { [weak environment] in
+                let query = HistoryQuery(page: HistoryPage(offset: 0, limit: 6))
+                return (try? await environment?.store.page(query).items) ?? []
+            },
+            thumbnail: { [weak environment] card in
+                guard let previews = environment?.previews else { return nil }
+                await previews.load(card)
+                return previews.image(for: card.id)
+            },
+            use: { [weak panelController] itemID in Task { await panelController?.use(itemID) } },
             queue: environment.panelModel.pasteQueue,
             pasteNext: { [weak self] in self?.pasteNextInQueue() },
+            showQueue: { [weak environment, weak panelController] in
+                panelController?.open(from: "menu")
+                environment?.panelModel.openPasteQueue()
+            },
             openRecentlyDeleted: { [weak environment, weak panelController] in
                 panelController?.open(from: "menu")
                 environment?.panelModel.openRecentlyDeleted()
@@ -216,11 +273,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 environment.panelModel.queueStatus(notice)
             }
             apply(environment.settings.settings)
+            canShowHistory = true
             if await environment.panelModel.welcomeIfNew() {
                 panelController.open(from: "first launch")
+            } else if let link = pendingLink {
+                follow(link)
             } else {
                 panelController.prerender()
             }
+            pendingLink = nil
             await environment.tidyUp()
         }
     }
@@ -230,12 +291,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let environment else { return }
         NSApp.appearance = settings.appearance.nsAppearance
         environment.apply(settings: settings)
-        panelController?.settingsDidChange()
+        panelController?.settingsDidChange(settings)
         let usesDepthEffects = KopiDepth.isAllowed(bySetting: settings.usesDepthEffects)
         radialController?.configure(enabled: settings.radialEnabled, trigger: settings.radialTrigger, usesDepthEffects: usesDepthEffects,
                                     options: settings.radialOptions, pastesDirectly: settings.pastesDirectly)
         toast.usesDepthEffects = usesDepthEffects
-        registerPasteQueueHotKey()
+        registerPasteQueueHotKey(settings)
+        let plainPaste = settings.activePlainPasteHotkey
+        let isRefused = !plainPasteHotKey.register(plainPaste, onPress: { [weak self] in self?.pasteWithoutFormatting() }) && plainPaste != nil
+        // Said once, not at every change of some other setting.
+        if isRefused, refusedHotkey != plainPaste, let plainPaste {
+            toast.show("\(plainPaste.displayString) is taken by another application. Choose another shortcut in Settings", on: ScreenGeometry.displayUnderPointer())
+        }
+        refusedHotkey = isRefused ? plainPaste : nil
         scheduleEndOfPause(settings)
         if hotKey?.register(settings.activeHotkey, onPress: { [weak panelController] in panelController?.toggle() }) == false,
            settings.activeHotkey != nil {
@@ -247,9 +315,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarController?.update(captureState: environment.captureStatus.state, settings: settings)
     }
 
-    private func registerPasteQueueHotKey() {
+    /// - Parameter updated: Settings that are just being announced. The store still answers with
+    ///   the old ones then.
+    private func registerPasteQueueHotKey(_ updated: KopiSettings? = nil) {
         guard let environment else { return }
-        let settings = environment.settings.settings
+        let settings = updated ?? environment.settings.settings
         let hotKey = pasteQueueHotKey ?? GlobalHotKey(identifier: 3)
         pasteQueueHotKey = hotKey
         let isActive = environment.panelModel.pasteQueue.queue.isActive
@@ -268,6 +338,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Takes the formatting off the clipboard and pastes it, or leaves that to ⌘V when macOS does not
+    /// let Kopi paste.
+    private func pasteWithoutFormatting() {
+        panelController?.makeWay(for: "pasting without formatting") { [weak self] in
+            guard let self, let service = self.environment?.service, !self.isPastingPlain else { return }
+            self.isPastingPlain = true
+            defer { self.isPastingPlain = false }
+            var refusal: String?
+            do {
+                if try await !service.removeFormatting() { refusal = "There is no text on the clipboard" }
+            } catch ClipboardServiceError.confidentialContent {
+                // A password has no formatting. It is pasted as it is, still marked as one.
+            } catch {
+                refusal = userFacingDescription(error)
+            }
+            if refusal == nil {
+                guard await !PasteSender().paste() else { return }
+                refusal = "Without formatting now. Press ⌘V to paste"
+            }
+            if let refusal { self.toast.show(refusal, on: ScreenGeometry.displayUnderPointer()) }
+        }
+    }
+
     /// Ends a pause that was only meant to last a while, also when that moment passed while the
     /// Mac slept or Kopi was closed.
     private func scheduleEndOfPause(_ settings: KopiSettings) {
@@ -275,20 +368,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pauseTimer = nil
         guard settings.isCapturePaused, let end = settings.capturePausedUntil else { return }
         pauseTimer = Task { [weak self] in
-            let wait = end.timeIntervalSinceNow
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            guard !Task.isCancelled, let store = self?.environment?.settings, store.settings.pauseIsOver() else { return }
-            store.update { $0.resumeCapture() }
+            // The clock of the Mac may be corrected while this waits. It is looked at again until it
+            // says that the time has come, or copies would never be saved again.
+            while !Task.isCancelled {
+                guard let store = self?.environment?.settings, store.settings.isCapturePaused else { return }
+                if store.settings.pauseIsOver() {
+                    store.update { $0.resumeCapture() }
+                    return
+                }
+                try? await Task.sleep(for: .seconds(min(max(end.timeIntervalSinceNow, 0.05), 60)))
+            }
         }
     }
 
     /// `kopi://open` and `kopi://search?text=…`, for Raycast, Alfred and Shortcuts. Any web page
     /// can call these too, so they only ever show the panel and never touch a card.
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let environment, let command = urls.compactMap(KopiLink.init).last else { return }
+        guard let link = urls.compactMap(KopiLink.init).last else { return }
+        if canShowHistory { follow(link) } else { pendingLink = link }
+    }
+
+    private func follow(_ link: KopiLink) {
         panelController?.open(from: "link")
-        guard case .search(let text) = command else { return }
-        environment.panelModel.showSearch(text)
+        guard case .search(let text) = link else { return }
+        environment?.panelModel.showSearch(text)
     }
 
     private func presentStartupFailure(_ error: any Error) {

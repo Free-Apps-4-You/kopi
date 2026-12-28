@@ -24,22 +24,31 @@ final class PanelController: NSObject {
     private let model: PanelViewModel
     private let service: ClipboardService
     private let settings: KopiSettingsStore
-    private let toast = PanelToastController()
+    let toast = PanelToastController()
     var pasteSender = PasteSender()
 
-    private var panel: KopiPanel?
+    private(set) var panel: KopiPanel?
+    /// Replaced in tests, which must neither show anything nor take the keyboard.
+    var makePanel: @MainActor () -> KopiPanel = KopiPanel.make
     private var placement: PanelPlacement?
     private var keyMonitor: Any?
     private var globalClickMonitor: Any?
     private var paddingClickMonitor: Any?
     private var previousApplication: NSRunningApplication?
-    private var isOpening = false
-    private var isClosing = false
+    private(set) var isOpening = false
+    private(set) var isClosing = false
     private var visibilityGeneration = UUID()
     private var presentationIntent = WindowPresentationIntent()
     private var authenticationSubscription: AnyCancellable?
     private var keyboardWatch = KeyboardWatch()
-    private var dismissCompletions: [@MainActor () -> Void] = []
+    /// The copy that is on its way. A later choice takes its place, even if the first card needs
+    /// longer, as a large picture does.
+    private var copying: Task<Void, Never>?
+    private enum Purpose { case other, applicationInFront, paste, message }
+    private var dismissCompletions: [(purpose: Purpose, run: @MainActor () -> Void)] = []
+    /// Called before the panel is shown.
+    var willOpen: (() -> Void)?
+    private var screenObserver: (any NSObjectProtocol)?
     var isPointerOverMenuBarItem: (() -> Bool)?
 
     /// Called after the panel becomes visible or is dismissed, so the hover monitor can
@@ -60,6 +69,16 @@ final class PanelController: NSObject {
             .sink { [weak self] _ in
                 DispatchQueue.main.async { self?.confirmKeyboard() }
             }
+        model.onPasteRequested = { [weak self] in self?.pasteAfterDismissal() }
+        model.onCopied = { [weak self] in self?.makeWay(afterCopying: $0) }
+        model.notes.onCopied = { [weak model] in model?.didCopy($0) }
+        // A display was connected, unplugged or arranged anew, and macOS may have moved the panel.
+        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isVisible, !self.isOpening, let panel = self.panel else { return }
+                self.position(panel)
+            }
+        }
     }
 
     var isVisible: Bool { isOpening || (!isClosing && (panel?.isVisible ?? false)) }
@@ -132,6 +151,10 @@ final class PanelController: NSObject {
             return
         }
         PanelDiagnostics.event("Opening from \(source)")
+        willOpen?()
+        // The panel was still folding away to paste something, or to say what was copied. Whoever asks
+        // for it again wants to see it, and must not find that pasted when it is closed the next time.
+        dismissCompletions.removeAll { $0.purpose != .other }
         let generation = UUID()
         visibilityGeneration = generation
         isOpening = true
@@ -231,11 +254,14 @@ final class PanelController: NSObject {
         }
     }
 
-    private func performDismiss(restoreFocus: Bool, completion: (@MainActor () -> Void)? = nil) {
+    private func performDismiss(restoreFocus: Bool, purpose: Purpose = .other, completion: (@MainActor () -> Void)? = nil) {
         KopiTooltipPresenter.shared.hideAll()
         // Kept across a dismissal that replaces this one: Settings waits for the panel to be
         // gone, and opening Kopi stays blocked until it has been told.
-        if let completion { dismissCompletions.append(completion) }
+        // Of several pastes only the last is meant: there is one clipboard, and one card on it. The
+        // same goes for what is said about it.
+        if purpose == .paste || purpose == .message { dismissCompletions.removeAll { $0.purpose == purpose } }
+        if let completion { dismissCompletions.append((purpose, completion)) }
         guard let panel else { finishDismissal(); return }
         let wasPresented = isOpening || isClosing || panel.isVisible
         let generation = UUID()
@@ -244,7 +270,11 @@ final class PanelController: NSObject {
         isClosing = true
         removeMonitors()
         model.panelDidClose()
-        if restoreFocus { self.restoreFocus() }
+        if restoreFocus {
+            // Now, not once the panel is gone: what is typed from here on is meant for the application in front.
+            panel.giveUpKeyboard()
+            self.restoreFocus()
+        }
         let duration = !wasPresented || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : settings.settings.animationSpeed.closingDuration
         WindowTransition.animate(panel.contentView, opening: false, fromTop: true, duration: duration, sourceWidth: placement?.triggerRect.width,
                                  inDepth: settings.settings.usesDepthEffects)
@@ -259,6 +289,8 @@ final class PanelController: NSObject {
                 PanelDiagnostics.event("Panel ordered out; visible: \(panel.isVisible)")
                 panel.alphaValue = 1
                 self.isClosing = false
+                // What was typed while the panel folded away was not meant for the next search.
+                self.model.panelDidDisappear()
                 self.onVisibilityChange?(false)
                 self.finishDismissal()
             }
@@ -268,12 +300,12 @@ final class PanelController: NSObject {
     private func finishDismissal() {
         let completions = dismissCompletions
         dismissCompletions = []
-        completions.forEach { $0() }
+        completions.forEach { $0.run() }
     }
 
     private func focusSearchField() {
         guard let panel, model.preview == nil, model.editor == nil,
-              model.newItemDraft == nil,
+              model.newItemDraft == nil, !model.sheetTakesText,
               model.notes.preview == nil, model.passwords.draft == nil else { return }
         func find(_ view: NSView) -> NSTextField? {
             if let field = view as? NSTextField, field.identifier?.rawValue == "kopi.search" { return field }
@@ -286,33 +318,90 @@ final class PanelController: NSObject {
 
     // MARK: - Copying
 
-    /// ⌘C: copies the card and leaves the panel open.
-    func copy(_ itemID: ClipboardItemID) { copy(itemID, thenPaste: false) }
+    /// ⌘C: copies the card and leaves the pasting to the user.
+    func copy(_ itemID: ClipboardItemID) {
+        copying?.cancel()
+        copying = Task { await copy(itemID, thenPaste: false) }
+    }
 
     /// Return, a click and ⌘1–9. With direct pasting switched on, the panel makes way and the
-    /// card is pasted into the application behind it.
-    func choose(_ itemID: ClipboardItemID) { copy(itemID, thenPaste: settings.settings.pastesDirectly) }
-
-    private func copy(_ itemID: ClipboardItemID, thenPaste: Bool) {
-        Task { @MainActor in
-            do {
-                let copy = try await service.copyCard(itemID)
-                model.selectForPaste(itemID)
-                // Half of the files is not what was meant to be pasted.
-                if thenPaste, copy.isComplete {
-                    pasteAfterDismissal()
-                    return
-                }
-                model.markCopied(itemID)
-                model.showStatus(copy.message, isError: !copy.isComplete)
-            } catch {
-                model.report(error: error)
-            }
+    /// card is pasted into the application behind it. A snippet asks for its blanks first.
+    func choose(_ itemID: ClipboardItemID) {
+        // The second half of a double click lands on a panel that is folding away. The card was
+        // chosen with the first.
+        guard !isClosing else { return }
+        let pastes = settings.settings.pastesDirectly
+        copying?.cancel()
+        copying = Task {
+            guard var draft = await model.snippet(of: itemID) else { return await copy(itemID, thenPaste: pastes) }
+            guard !Task.isCancelled else { return }
+            model.selectForPaste(itemID)
+            draft.pastes = pastes
+            await model.fill(draft)
         }
     }
 
+    /// Copies a card that was chosen outside of the panel, on the wheel or in the menu bar. `nil` for a
+    /// snippet with blanks, for which the panel opens to ask; one that fills itself in is copied.
+    func copyFromOutside(_ itemID: ClipboardItemID, thenPaste: Bool) async throws -> CardCopy? {
+        guard var draft = await model.snippet(of: itemID) else { return try await service.copyCard(itemID) }
+        guard !draft.template.fields.isEmpty else {
+            try await model.write(draft)
+            return CardCopy(state: OwnCopyState(itemID: itemID, changeCount: 0))
+        }
+        draft.pastes = thenPaste
+        open(from: "snippet with blanks")
+        await model.fill(draft)
+        return nil
+    }
+
+    /// The menu bar's way to a card. The application in front has kept the keyboard all the time.
+    func use(_ itemID: ClipboardItemID) async {
+        let pastes = settings.settings.pastesDirectly
+        do {
+            guard let copy = try await copyFromOutside(itemID, thenPaste: pastes) else { return }
+            // Half of the files is not what was meant to be pasted.
+            if pastes, copy.isComplete { pasteAfterDismissal() } else { toast.show(copy.message, on: ScreenGeometry.displayUnderPointer()) }
+        } catch {
+            toast.show(userFacingDescription(error), on: ScreenGeometry.displayUnderPointer())
+        }
+    }
+
+    private func copy(_ itemID: ClipboardItemID, thenPaste: Bool) async {
+        do {
+            let copy = try await service.copyCard(itemID)
+            guard !Task.isCancelled else { return }
+            model.selectForPaste(itemID)
+            if thenPaste, copy.isComplete {
+                pasteAfterDismissal()
+                return
+            }
+            model.markCopied(itemID)
+            model.didCopy(copy)
+        } catch {
+            if !Task.isCancelled { model.report(error: error) }
+        }
+    }
+
+    /// What was copied is meant for another application. The panel folds away by itself, so that all
+    /// that is left to do is ⌘V, and what was copied is said once it is gone.
+    private func makeWay(afterCopying message: String) {
+        // Something is being written, and the copy may well be meant for it.
+        guard !model.hasActiveEditor else { return model.showStatus(message) }
+        makeWay(for: "copied", purpose: .message) { [weak self] in
+            self?.toast.show(message, on: ScreenGeometry.displayUnderPointer())
+        }
+    }
+
+    /// Text was copied in one of Kopi's windows. A piece that was selected in a preview is on its way to
+    /// another application, like a whole card. In a text field it is only moved around.
+    func textWasCopied() {
+        guard isVisible, panel?.isKeyWindow == true, !isEditingText, hasSelectedPreviewText else { return }
+        model.didCopy("Selected text copied")
+    }
+
     private func pasteAfterDismissal() {
-        makeWay(for: "pasting") { [weak self] in
+        makeWay(for: "pasting", purpose: .paste) { [weak self] in
             guard let self else { return }
             if await !self.pasteSender.paste() {
                 self.toast.show(self.pasteSender.isAllowed() ? "Copied. Press ⌘V to paste"
@@ -324,7 +413,9 @@ final class PanelController: NSObject {
 
     /// Runs something that is meant for the application in front. It has the keyboard back once
     /// the panel is gone, and before that a paste would end up in Kopi itself.
-    func makeWay(for reason: String, _ action: @escaping @MainActor () async -> Void) {
+    func makeWay(for reason: String, _ action: @escaping @MainActor () async -> Void) { makeWay(for: reason, purpose: .applicationInFront, action) }
+
+    private func makeWay(for reason: String, purpose: Purpose, _ action: @escaping @MainActor () async -> Void) {
         guard isVisible || isClosing else {
             Task { await action() }
             return
@@ -335,7 +426,7 @@ final class PanelController: NSObject {
             return
         }
         PanelDiagnostics.event("Closing: \(reason)")
-        performDismiss(restoreFocus: true) { [weak self] in
+        performDismiss(restoreFocus: true, purpose: purpose) { [weak self] in
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(60))
                 guard let self, !self.isVisible else { return }
@@ -393,7 +484,7 @@ final class PanelController: NSObject {
 
     private func ensurePanel() -> KopiPanel {
         if let panel { return panel }
-        let panel = KopiPanel.make()
+        let panel = makePanel()
         panel.delegate = self
         let commands = PanelCommands(
             copy: { [weak self] itemID in self?.copy(itemID) },
@@ -429,7 +520,7 @@ final class PanelController: NSObject {
                 return consumed ? nil : event
             }
         }
-        installClickMonitors()
+        installClickMonitors(isWanted: settings.settings.dismissesOnOutsideClick)
     }
 
     private func removeMonitors() {
@@ -446,8 +537,8 @@ final class PanelController: NSObject {
     /// setting asks for that. The global monitor never sees the application's own
     /// events, so a click in the panel does not reach it; the local monitor adds the
     /// transparent margin the panel's shadow keeps around the visible surface.
-    private func installClickMonitors() {
-        guard settings.settings.dismissesOnOutsideClick else { return }
+    private func installClickMonitors(isWanted: Bool) {
+        guard isWanted else { return }
         if globalClickMonitor == nil {
             globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -477,11 +568,12 @@ final class PanelController: NSObject {
         paddingClickMonitor = nil
     }
 
-    /// Follows the dismissal setting, which the user can change while the panel is open.
-    func settingsDidChange() {
+    /// Follows the dismissal setting, which the user can change while the panel is open. The new
+    /// settings are handed over: the store still has the old ones while it announces them.
+    func settingsDidChange(_ settings: KopiSettings) {
         guard isVisible else { return }
-        if settings.settings.dismissesOnOutsideClick {
-            installClickMonitors()
+        if settings.dismissesOnOutsideClick {
+            installClickMonitors(isWanted: true)
         } else {
             removeClickMonitors()
         }
@@ -501,7 +593,7 @@ final class PanelController: NSObject {
     /// Settings belongs to this process, so neither the global click monitor nor
     /// application deactivation sees its clicks. Dismiss without consuming them or
     /// restoring the previous application's focus. Padding clicks are consumed.
-    private func handleLocalClick(_ event: NSEvent) -> Bool {
+    func handleLocalClick(_ event: NSEvent) -> Bool {
         guard isVisible,
               let panel,
               settings.settings.dismissesOnOutsideClick
@@ -516,10 +608,9 @@ final class PanelController: NSObject {
         }
         guard event.window === panel else { return false }
         let point = panel.convertPoint(toScreen: event.locationInWindow)
-        guard placement?.containsRevealTarget(point) != true,
-              placement?.containsSurface(point) != true else {
-            return false
-        }
+        // Where the panel is, not where it was put: macOS moves it when a display goes away.
+        let surface = panel.frame.insetBy(dx: KopiTheme.shadowInset, dy: KopiTheme.shadowInset)
+        guard placement?.containsRevealTarget(point) != true, !surface.contains(point) else { return false }
         dismiss(restoreFocus: true, reason: "clicked beside the panel")
         return true
     }
@@ -555,9 +646,14 @@ final class PanelController: NSObject {
     }
 
     /// Handles one key press while the panel is open, returning whether it was consumed.
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
+    func handleKeyDown(_ event: NSEvent) -> Bool {
         guard event.window === panel else { return false }
+        panel?.keyWentDown(event)
         if model.showsSavePrompt { return false }
+        // Space opens and closes a preview. Held down it would do both, thirty times a second.
+        if event.isARepeat, event.keyCode == PanelKeyBindings.spaceKeyCode, !isEditingText { return true }
+        // A button the keyboard was moved to is pressed with these keys.
+        if event.keyCode == PanelKeyBindings.spaceKeyCode || Self.isReturn(event), let control = panel?.firstResponder as? NSControl, !(control is NSTextField) { return false }
         // An input method that is composing text, as for Japanese or Chinese, owns every
         // key: Return and Space confirm a choice there, and the arrows move through them.
         if (panel?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
@@ -568,7 +664,9 @@ final class PanelController: NSObject {
             model.dismissWelcome()
             return true
         }
-        if event.keyCode == 13, Self.modifiers(from: event.modifierFlags) == [.command] {
+        let modifiers = Self.modifiers(from: event.modifierFlags)
+        let shortcut = modifiers == [.command] ? PanelKeyBindings.shortcutKeyCode(event.keyCode, characters: Self.shortcutCharacters(of: event)) : nil
+        if shortcut == PanelKeyBindings.wKeyCode {
             dismiss(); return true
         }
         if model.hasSheet {
@@ -579,12 +677,12 @@ final class PanelController: NSObject {
             }
             // Those without a field of their own must not let typing through to the search
             // field behind them.
-            return !model.sheetTakesText && Self.modifiers(from: event.modifierFlags).subtracting(.shift).isEmpty
+            return !model.sheetTakesText && modifiers.subtracting(.shift).isEmpty
         }
         if model.newItemDraft != nil {
             if event.keyCode == PanelKeyBindings.escapeKeyCode { model.cancelNewItem(); return true }
-            if event.keyCode == 9, Self.modifiers(from: event.modifierFlags) == [.command] {
-                let types = Set((NSPasteboard.general.types ?? []).map(\.rawValue))
+            if shortcut == PanelKeyBindings.vKeyCode {
+                let types = Set(PasteboardGate.shared.passOnMain { NSPasteboard.general.types ?? [] }.map(\.rawValue))
                 let hasImage = ClipboardRepresentationKind.allCases.contains { $0.isImage && types.contains($0.pasteboardType) }
                 // The field would simply take a password in; this way it is refused and why.
                 let isConfidential = !types.isDisjoint(with: ConfidentialPasteboardMarker.types)
@@ -595,6 +693,16 @@ final class PanelController: NSObject {
             }
             // A draft owns editing shortcuts; never paste a background card by mistake.
             return false
+        }
+        if !model.hasActiveEditor {
+            if let step = PanelKeyBindings.sectionStep(keyCode: event.keyCode, modifiers: modifiers) {
+                model.showSection(step)
+                return true
+            }
+            if shortcut == PanelKeyBindings.fKeyCode {
+                focusSearchField()
+                return true
+            }
         }
         if model.section == .passwords {
             if event.keyCode == PanelKeyBindings.escapeKeyCode {
@@ -612,8 +720,7 @@ final class PanelController: NSObject {
         if model.section == .notes {
             let notes = model.notes
             let action = PanelKeyBindings.action(for: PanelKeyEvent(
-                keyCode: event.keyCode, characters: event.charactersIgnoringModifiers ?? "",
-                modifiers: Self.modifiers(from: event.modifierFlags),
+                keyCode: event.keyCode, characters: Self.shortcutCharacters(of: event), modifiers: modifiers,
                 presentation: notes.preview == nil ? .grid : .preview,
                 isTextEditing: isEditingText, hasVisibleCard: notes.pasteTarget != nil || !notes.isSettled,
                 visibleCardCount: notes.isSettled ? notes.filteredNotes.count : PanelKeyBindings.digitKeyCodes.count,
@@ -651,8 +758,8 @@ final class PanelController: NSObject {
         }
         let keyEvent = PanelKeyEvent(
             keyCode: event.keyCode,
-            characters: event.charactersIgnoringModifiers ?? "",
-            modifiers: Self.modifiers(from: event.modifierFlags),
+            characters: Self.shortcutCharacters(of: event),
+            modifiers: modifiers,
             presentation: model.presentation,
             isTextEditing: isEditingText,
             // Until a search is answered nobody knows what it will show; ``act`` waits for it.
@@ -672,7 +779,7 @@ final class PanelController: NSObject {
         case .cancelEditor:
             model.cancelEditor()
         case .copySelection:
-            let isReturn = event.keyCode != PanelKeyBindings.cKeyCode
+            let isReturn = Self.isReturn(event)
             act { [weak self] in isReturn ? self?.choose($0) : self?.copy($0) }
         case .copySelectionAsPlainText:
             act { [model] itemID in Task { await model.copyPlainText(itemID) } }
@@ -705,10 +812,24 @@ final class PanelController: NSObject {
             act { [model] in model.queueForPasting([$0]) }
         case .pasteIntoCollection:
             Task { await model.pasteClipboardIntoCollection() }
+        case .switchSection(let step):
+            model.showSection(step)
+        case .focusSearch:
+            focusSearchField()
         case .none:
             return false
         }
         return true
+    }
+
+    private static func isReturn(_ event: NSEvent) -> Bool {
+        event.keyCode == PanelKeyBindings.returnKeyCode || event.keyCode == PanelKeyBindings.keypadEnterKeyCode
+    }
+
+    /// What the key types together with ⌘, which some layouts answer with another letter than
+    /// without. The menus of macOS go by the same.
+    private static func shortcutCharacters(of event: NSEvent) -> String {
+        event.characters(byApplyingModifiers: .command) ?? event.charactersIgnoringModifiers ?? ""
     }
 
     /// Commands that several chosen cards share. The others are about one card and stay so.
@@ -716,8 +837,8 @@ final class PanelController: NSObject {
         let ids = model.marks.itemIDs
         switch action {
         case .copySelection, .copySelectionAsPlainText:
-            let pastes = event.keyCode != PanelKeyBindings.cKeyCode && settings.settings.pastesDirectly
-            Task { if await model.copyMarked(), pastes { pasteAfterDismissal() } }
+            let pastes = Self.isReturn(event) && settings.settings.pastesDirectly
+            Task { await model.copyMarked(pastes: pastes) }
         case .deleteSelection: if !event.isARepeat { Task { await model.delete(ids) } }
         case .togglePin: Task { await model.togglePins(ids) }
         case .queueSelection: model.queueForPasting(ids)

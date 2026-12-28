@@ -18,9 +18,15 @@ final class KeyboardOwner: @unchecked Sendable {
     static let shared = KeyboardOwner()
     private let lock = NSLock()
     private var value = false
+    private var copy: Int?
     var isKopi: Bool {
         get { lock.withLock { value } }
         set { lock.withLock { value = newValue } }
+    }
+    /// The generation of the clipboard that text copied in one of Kopi's windows made.
+    var ownCopy: Int? {
+        get { lock.withLock { copy } }
+        set { lock.withLock { copy = newValue } }
     }
 }
 
@@ -29,9 +35,13 @@ final class KeyboardOwner: @unchecked Sendable {
 struct PanelAwareFrontmostApp: FrontmostAppProviding {
     let workspace = WorkspaceFrontmostAppProvider()
 
-    func frontmostApp() -> SourceAppInfo? {
-        KeyboardOwner.shared.isKopi
-            ? SourceAppInfo(bundleIdentifier: SourceAppInfo.kopiBundleIdentifier, name: "Kopi", processIdentifier: ProcessInfo.processInfo.processIdentifier)
-            : workspace.frontmostApp()
+    func frontmostApp() -> SourceAppInfo? { KeyboardOwner.shared.isKopi ? Self.kopi : workspace.frontmostApp() }
+
+    /// The panel folds away as soon as something was copied in it, and has given the keyboard back by the
+    /// time the capture worker looks.
+    func knownSource(of changeCount: Int) -> SourceAppInfo? { KeyboardOwner.shared.ownCopy == changeCount ? Self.kopi : nil }
+
+    private static var kopi: SourceAppInfo {
+        SourceAppInfo(bundleIdentifier: SourceAppInfo.kopiBundleIdentifier, name: "Kopi", processIdentifier: ProcessInfo.processInfo.processIdentifier)
     }
 }

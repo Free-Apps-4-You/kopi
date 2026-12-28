@@ -116,7 +116,8 @@ struct PanelRootView: View {
             content
             Divider().overlay(KopiTheme.border(contrast: contrast))
             if model.marks.isEmpty {
-                PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState, queue: model.pasteQueue) {
+                PanelStatusBar(hints: hints, status: model.statusMessage, captureState: model.captureState, captureFailure: model.captureFailure, queue: model.pasteQueue,
+                               openQueue: { model.openPasteQueue() }) {
                     Task { await model.undoDeletion() }
                 }
             } else {
@@ -247,8 +248,8 @@ struct PanelRootView: View {
             if model.section == .notes {
                 NotesPanelOverlays(model: model.notes, commands: commands)
             }
-            if model.showsRecentlyDeleted {
-                RecentlyDeletedView(model: model.recentlyDeleted, retention: model.settings.settings.deletedCardRetention) { model.showsRecentlyDeleted = false }
+            if let code = model.qrCode {
+                QRCodeView(code: code, copy: { Task { await model.copyQRCode(code) } }, close: { model.qrCode = nil })
                     .transition(.kopiOverlay)
             }
             if let comparison = model.comparison {
@@ -263,6 +264,15 @@ struct PanelRootView: View {
                 FolderEditorView(model: model, draft: draft)
                     .transition(.kopiOverlay)
             }
+            // Above a form that is kept half filled in.
+            if model.showsRecentlyDeleted {
+                RecentlyDeletedView(model: model.recentlyDeleted, retention: model.settings.settings.deletedCardRetention) { model.showsRecentlyDeleted = false }
+                    .transition(.kopiOverlay)
+            }
+            if model.showsPasteQueue {
+                PasteQueueView(model: model.pasteQueue, shortcut: model.settings.settings.pasteQueueHotkey.displayString) { model.showsPasteQueue = false }
+                    .transition(.kopiOverlay)
+            }
             if model.showsWelcome {
                 WelcomeView(hotkey: model.welcomeHotkey, radialTrigger: model.welcomeRadialTrigger,
                             hoverIsOn: model.welcomeHoverIsOn) { model.dismissWelcome() }
@@ -275,6 +285,8 @@ struct PanelRootView: View {
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsWelcome)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsRecentlyDeleted)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.comparison?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.qrCode?.id)
+        .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.showsPasteQueue)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.templateDraft?.id)
         .animation(KopiMotion.overlay(reduceMotion: reduceMotion), value: model.folderDraft?.id)
     }

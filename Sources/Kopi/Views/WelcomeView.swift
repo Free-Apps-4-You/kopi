@@ -29,7 +29,7 @@ struct WelcomeView: View {
                         if let radialTrigger {
                             step("circle.grid.cross", "Tap \(radialTrigger.title) for recent copies", "They open in a wheel around your pointer.")
                         }
-                        step("doc.on.clipboard", "Click a card to copy it", "Then paste with ⌘V wherever you need it.")
+                        step("doc.on.clipboard", "Click a card to copy it", "Kopi closes by itself, and ⌘V pastes it wherever you need it.")
                     }
                     HStack {
                         Text("Copy something to begin.").font(.system(size: 11)).foregroundStyle(.tertiary)

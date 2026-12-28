@@ -25,6 +25,7 @@ struct PlainTextEditorView: NSViewRepresentable {
         editor.textContainer?.widthTracksTextView = true
         editor.string = text
         editor.delegate = context.coordinator
+        context.coordinator.follow(editor)
         editor.setAccessibilityLabel(label)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -35,12 +36,21 @@ struct PlainTextEditorView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.text = $text
         guard let editor = scroll.documentView as? NSTextView else { return }
-        if editor.string != text { editor.string = text }
+        if !editor.hasMarkedText(), editor.string != text { editor.string = text }
         editor.setAccessibilityLabel(label)
     }
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var text: Binding<String>
+        private var undoObserver: UndoObserver?
         init(text: Binding<String>) { self.text = text }
+
+        /// Takes over what is undone and redone as well.
+        func follow(_ editor: NSTextView) {
+            undoObserver = UndoObserver(undoManager: { [weak editor] in editor?.undoManager }) { [weak self, weak editor] in
+                if let editor { self?.text.wrappedValue = editor.string }
+            }
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let editor = notification.object as? NSTextView else { return }
             text.wrappedValue = editor.string
@@ -48,7 +58,7 @@ struct PlainTextEditorView: NSViewRepresentable {
     }
 }
 
-private final class ComposerTextView: NSTextView {
+private final class ComposerTextView: SteadyTextView {
     /// The keyboard went to something else while the editor was on screen. SwiftUI attaches the
     /// view once more when it starts to leave, which must not take the keyboard back.
     private var hasGivenUpKeyboard = false

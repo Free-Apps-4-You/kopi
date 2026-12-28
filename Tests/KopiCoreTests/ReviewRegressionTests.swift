@@ -124,8 +124,8 @@ struct ReviewRegressionTests {
     }
 
     @Test("A host with a port is an address, not a scheme", arguments: [
-        ("example.com:8443/docs", "https://example.com:8443/docs"), ("localhost:3000", "https://localhost:3000"),
-        ("192.168.1.4:8080?x=1", "https://192.168.1.4:8080?x=1"), ("http://example.com:80/a", "http://example.com:80/a"),
+        ("example.com:8443/docs", "https://example.com:8443/docs"), ("localhost:3000", "http://localhost:3000"),
+        ("192.168.1.4:8080?x=1", "http://192.168.1.4:8080?x=1"), ("http://example.com:80/a", "http://example.com:80/a"),
         ("tel:5551234", "tel:5551234"), ("mailto:ada@example.com", "mailto:ada@example.com"), ("example.com", "https://example.com"),
         ("com.example.app:item", "com.example.app:item"), ("example.com:99999", "example.com:99999")
     ])

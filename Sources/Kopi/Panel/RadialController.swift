@@ -63,9 +63,11 @@ final class RadialController {
     private let previews: PreviewStore
     private weak var clipboardPanel: PanelController?
     private let hotkey = GlobalHotKey(identifier: 2)
-    private let state = RadialState()
-    private let toast = PanelToastController()
+    let state = RadialState()
+    let toast = PanelToastController()
     private var window: KopiPanel?
+    /// Replaced in tests, which must neither show anything nor take the keyboard.
+    var makePanel: @MainActor () -> KopiPanel = KopiPanel.make
     private var timer: Timer?
     private var monitor: Any?
     private var resignObserver: (any NSObjectProtocol)?
@@ -73,10 +75,12 @@ final class RadialController {
     private var generation = UUID()
     private var loadTask: Task<Void, Never>?
     private var lastScroll = Date.distantPast
-    private var center = NSPoint.zero
+    private(set) var center = NSPoint.zero
     private var activationPoint = NSPoint.zero
     private var lastPointer = NSPoint.zero
-    private var isOpen = false
+    private(set) var isOpen = false
+    /// Replaced in tests, which cannot move the pointer.
+    var pointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Kept in the state alone: the wheel explains itself differently while nothing is held.
     private var isLatched: Bool {
         get { state.isLatched }
@@ -84,6 +88,7 @@ final class RadialController {
     }
     private var keyboardWatch = KeyboardWatch()
     private var openedAt = Date.distantPast
+    private var keepsSelection = false
     private var cache: [CacheKey: HistoryPageResult] = [:]
     private struct CacheKey: Hashable {
         let source: RadialSource
@@ -118,6 +123,9 @@ final class RadialController {
         }
     }
 
+    /// The panel is about to open, and there is only one keyboard for both.
+    func makeWay() { finish(commit: false, restoreFocus: false) }
+
     /// From a button, with no key to let go of, so the wheel stays until it is used.
     func show() {
         open()
@@ -125,11 +133,11 @@ final class RadialController {
     }
 
     /// A second press takes what is selected on a wheel that stayed open.
-    private func press() {
+    func press() {
         if isOpen, isLatched { finish(commit: true) } else { open() }
     }
 
-    private func release() {
+    func release() {
         guard isOpen, !isLatched else { return }
         if RadialHold.staysOpen(after: Date().timeIntervalSince(openedAt), hasSelection: state.selected != nil) {
             isLatched = true
@@ -157,8 +165,8 @@ final class RadialController {
         state.selected = nil
         state.controlsY = RadialGeometry.dockCenterY
         state.presented = false
-        let pointer = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+        let pointer = self.pointer()
+        let screen = ScreenGeometry.screen(at: pointer) ?? NSScreen.main
         let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
         let width = CGFloat(RadialGeometry.windowWidth) * scale
         let height = CGFloat(RadialGeometry.windowHeight) * scale
@@ -166,7 +174,7 @@ final class RadialController {
         let below = height - above
         center = NSPoint(x: min(max(pointer.x, bounds.minX + width / 2), bounds.maxX - width / 2),
                          y: min(max(pointer.y, bounds.minY + below), bounds.maxY - above))
-        let window = self.window ?? KopiPanel.make()
+        let window = self.window ?? makePanel()
         self.window = window
         window.contentView = RadialWindowContent(rootView: RadialView(state: state, previews: previews,
             choose: { [weak self] index in self?.finish(commit: true, chosen: index) },
@@ -191,7 +199,7 @@ final class RadialController {
                 self.finish(commit: false, restoreFocus: false); return event
             }
             if event.type == .leftMouseDown, event.window === self.window {
-                let pointer = NSEvent.mouseLocation
+                let pointer = self.pointer()
                 let x = (pointer.x - self.center.x) / self.scale
                 let y = (pointer.y - self.center.y) / self.scale
                 let dockTop = CGFloat(self.state.controlsY - RadialGeometry.wheelCenterY - 36)
@@ -235,41 +243,49 @@ final class RadialController {
         }
     }
 
-    private func handleKey(_ event: NSEvent) -> Bool {
-        switch event.keyCode {
+    func handleKey(_ event: NSEvent) -> Bool {
+        window?.keyWentDown(event)
+        // Letters by what the key types without ⌥, which is often still held and turns them into
+        // other characters.
+        switch PanelKeyBindings.shortcutKeyCode(event.keyCode, characters: event.charactersIgnoringModifiers ?? "") {
         case 53: finish(commit: false)
         case 36, 76: finish(commit: true)
         case 123: switchPage(-1)
         case 124: switchPage(1)
         case 48: selectNext(backwards: event.modifierFlags.contains(.shift))
-        // R, P and C by their place on the keyboard: ⌥ is often still held, and types other
-        // characters with them.
         case 15 where state.trigger != .optionR || isLatched: show(.recent)
         case 35: show(.pinned)
         case 8: show(.collection)
         case 125, 126: selectNext(backwards: event.keyCode == 126)
         default:
-            if let character = event.charactersIgnoringModifiers?.first, let number = character.wholeNumberValue,
+            // By their place too: some layouts need ⇧ for the digits of the top row. The others are
+            // those of a number pad.
+            let digit = PanelKeyBindings.digitKeyCodes.firstIndex(of: event.keyCode).map { $0 + 1 } ?? event.charactersIgnoringModifiers?.first?.wholeNumberValue
+            if let number = digit,
                (1...state.options.segmentCount).contains(number), state.items.indices.contains(number - 1), !state.loading {
                 state.selected = number - 1
-                lastPointer = NSEvent.mouseLocation
+                lastPointer = pointer()
             } else { return false }
         }
         return true
     }
 
-    private func updateSelection() {
+    func updateSelection() {
         guard !state.loading else { return }
-        let pointer = NSEvent.mouseLocation
+        let pointer = self.pointer()
         guard hypot(pointer.x - lastPointer.x, pointer.y - lastPointer.y) > 0.5 else { return }
         lastPointer = pointer
+        let selection = selection(at: pointer)
+        if state.selected != selection { state.selected = selection }
+    }
+
+    private func selection(at pointer: NSPoint) -> Int? {
         let x = (pointer.x - center.x) / scale
         let y = (pointer.y - center.y) / scale
         let isAtOrigin = hypot(pointer.x - activationPoint.x, pointer.y - activationPoint.y) < state.options.activationDistance
         let controlsBoundary = CGFloat(state.controlsY - RadialGeometry.wheelCenterY - 36)
-        let selection = isAtOrigin || y < -controlsBoundary ? nil
+        return isAtOrigin || y < -controlsBoundary ? nil
             : RadialSelection.index(x: x, y: y, count: state.items.count, previous: state.selected, cancelRadius: state.options.cancelRadius)
-        if state.selected != selection { state.selected = selection }
     }
 
     private func selectNext(backwards: Bool) {
@@ -277,7 +293,7 @@ final class RadialController {
         let count = state.items.count
         let index = state.selected ?? (backwards ? 0 : -1)
         state.selected = (index + (backwards ? count - 1 : 1)) % count
-        lastPointer = NSEvent.mouseLocation
+        lastPointer = pointer()
     }
 
     private func show(_ source: RadialSource) {
@@ -287,11 +303,12 @@ final class RadialController {
         load()
     }
 
-    private func switchPage(_ delta: Int) {
+    func switchPage(_ delta: Int) {
         guard !state.loading else { return }
         let page = min(max(state.page + delta, 0), state.pageCount - 1)
         guard page != state.page else { return }
         state.page = page
+        keepsSelection = state.selected != nil
         load()
     }
 
@@ -303,7 +320,7 @@ final class RadialController {
         let key = CacheKey(source: state.source, page: state.page)
         state.selected = nil
         state.loading = true
-        lastPointer = NSEvent.mouseLocation
+        lastPointer = pointer()
         if let cached = cache[key] { apply(cached); return }
         loadTask = Task { @MainActor [weak self, store] in
             do {
@@ -327,6 +344,10 @@ final class RadialController {
         state.totalCount = result.totalCount
         state.loading = false
         state.message = state.source.emptyMessage
+        // Leafing through the pages with the pointer resting on a card means the card that comes to
+        // lie under it. Without a selection, letting go would copy nothing.
+        if keepsSelection { state.selected = selection(at: pointer()) }
+        keepsSelection = false
     }
 
     private func finish(commit: Bool, restoreFocus: Bool = true, chosen: Int? = nil) {
@@ -345,20 +366,30 @@ final class RadialController {
         state.presented = false
         (window?.contentView as? RadialWindowContent)?.setPresented(false)
         let window = window
+        if restoreFocus { window?.giveUpKeyboard() }
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let delay: Duration = reduced || !restoreFocus ? .zero : .milliseconds(110)
         let closing = generation
         let target = target
+        // The card is on the clipboard before the wheel has faded. Whoever lets go and presses ⌘V
+        // right away does not wait for that.
+        let copying = item.map { item in
+            Task { @MainActor [service, clipboardPanel, pastes = state.pastesDirectly] () throws -> CardCopy? in
+                guard let clipboardPanel else { return try await service.copyCard(item.id) }
+                return try await clipboardPanel.copyFromOutside(item.id, thenPaste: pastes)
+            }
+        }
         Task { @MainActor [self] in
             if delay != .zero { try? await Task.sleep(for: delay) }
             let canRestore = generation == closing && !isOpen
             if canRestore { window?.orderOut(nil) }
-            guard let item else {
+            guard let copying else {
                 if canRestore, restoreFocus, NSApp.isActive, let target, target.processIdentifier != ProcessInfo.processInfo.processIdentifier { target.activate() }
                 return
             }
             do {
-                let copy = try await service.copyCard(item.id)
+                // Asked for its blanks in the panel, which has the keyboard now.
+                guard let copy = try await copying.value else { return }
                 if generation == closing, !isOpen, restoreFocus, NSApp.isActive, let target, !target.isTerminated { target.activate() }
                 if state.pastesDirectly, copy.isComplete, generation == closing, !isOpen, restoreFocus {
                     try? await Task.sleep(for: .milliseconds(60))

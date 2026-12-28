@@ -1,15 +1,22 @@
 import Foundation
 
-/// What a person asked for in the search field: words to find, and conditions such as
-/// `app:Safari`, `type:image`, `pinned:true` or `before:2026-12-01`.
+/// What a person asked for in the search field: words to find, in any order, passages in quotes,
+/// and conditions such as `app:Safari`, `type:image`, `pinned:true`, `not:draft` or
+/// `before:2026-12-01`.
 ///
 /// Anything that is not a condition Kopi knows, or whose value makes no sense, is searched for
 /// as it was typed, so `note: call Ada` and `https://example.com` stay ordinary text.
 public struct SearchSyntax: Sendable, Hashable {
-    /// The words to look for, without the conditions.
+    /// What to look for as it was typed, without the conditions.
     public var text = ""
+    /// Words and passages that all have to be in a card, wherever in it.
+    public var terms: [String] = []
+    /// Words and passages that must not be in it.
+    public var excluded: [String] = []
     /// Names or bundle identifiers of applications, any of which will do.
     public var applications: [String] = []
+    /// Names of folders of the collection, any of which will do.
+    public var folders: [String] = []
     public var kinds: Set<ClipboardItemKind> = []
     public var isPinned: Bool?
     public var isCollected: Bool?
@@ -21,16 +28,21 @@ public struct SearchSyntax: Sendable, Hashable {
     public init() {}
 
     public var hasConditions: Bool {
-        !applications.isEmpty || !kinds.isEmpty || isPinned != nil || isCollected != nil || from != nil || until != nil
+        !applications.isEmpty || !folders.isEmpty || !excluded.isEmpty || !kinds.isEmpty || isPinned != nil || isCollected != nil
+            || from != nil || until != nil
     }
 
+    /// More words than this were pasted rather than typed, and are looked for as one passage.
+    private static let maximumTerms = 12
+
     /// Shown where somebody may wonder what can be typed.
-    public static let examples = ["app:Safari", "type:image", "pinned:true", "before:2026-12-01", "on:yesterday"]
+    public static let examples = ["app:Safari", "type:image", "pinned:true", "before:2026-12-01", "on:yesterday", "not:draft", "folder:Work"]
 
     public init(_ query: String, now: Date = Date(), calendar: Calendar = .current) {
         // Nearly every search is without conditions, and is taken as it is.
         guard query.contains(":") else {
             text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            terms = Self.terms(in: text)
             return
         }
         var words: [String] = []
@@ -43,16 +55,41 @@ public struct SearchSyntax: Sendable, Hashable {
             words.append(token)
         }
         text = hasConditions ? words.joined(separator: " ") : query.trimmingCharacters(in: .whitespacesAndNewlines)
+        terms = Self.terms(in: text)
     }
 
-    /// Words separated by spaces. Quotes after the colon of a condition keep a name together,
-    /// as in `app:"Google Chrome"`.
+    /// The words and passages of a text without conditions, each of them once.
+    public static func terms(in text: String) -> [String] {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        var seen = Set<String>()
+        let terms = tokens(of: text).map(term).filter { !$0.isEmpty && seen.insert($0).inserted }
+        return terms.isEmpty || terms.count > maximumTerms ? [text] : terms
+    }
+
+    /// Whether every one of `terms` is in a text, whatever their case and accents.
+    public static func matches(_ text: String, terms: [String]) -> Bool {
+        let folded = ClipboardSearchText.folded(text)
+        return terms.allSatisfy { folded.contains(ClipboardSearchText.folded($0)) }
+    }
+
+    /// What a word stands for: the passage in quotes, also while the closing one is still to be
+    /// typed. Quotes elsewhere, as in `"name":`, belong to the text.
+    private static func term(_ token: String) -> String {
+        guard token.hasPrefix("\"") else { return token }
+        let inner = token.dropFirst()
+        guard let end = inner.firstIndex(of: "\"") else { return String(inner) }
+        return inner.index(after: end) == inner.endIndex ? String(inner[..<end]) : token
+    }
+
+    /// Words separated by spaces. Quotes at the beginning of a word, or after the colon of a
+    /// condition, keep several together, as in `"see you soon"` and `app:"Google Chrome"`.
     private static func tokens(of query: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var isQuoted = false
-        for character in query {
-            if character == "\"", isQuoted || current.hasSuffix(":") {
+        for character in ClipboardSearchText.withPlainPunctuation(query) {
+            if character == "\"", isQuoted || current.isEmpty || current.hasSuffix(":") {
                 isQuoted.toggle()
                 current.append(character)
             } else if character.isWhitespace, !isQuoted {
@@ -71,6 +108,10 @@ public struct SearchSyntax: Sendable, Hashable {
         switch name {
         case "app", "from":
             applications.append(value)
+        case "folder":
+            folders.append(value)
+        case "not", "without":
+            excluded.append(value)
         case "type", "kind":
             guard let kinds = Self.kinds(named: value.lowercased()) else { return false }
             self.kinds.formUnion(kinds)

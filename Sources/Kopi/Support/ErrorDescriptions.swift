@@ -30,6 +30,13 @@ func userFacingDescription(_ error: any Error) -> String {
         case .notURLEncoded: return "That card is not URL-encoded text."
         case .notBase64: return "That card does not contain Base64 text."
         case .notTable: return "That card does not contain a table."
+        case .noLinks: return "That card does not contain any links."
+        case .noEmailAddresses: return "That card does not contain any email addresses."
+        }
+    case let error as HistoryBackupError:
+        switch error {
+        case .notABackup: return "That is not a backup made by Kopi, or it is damaged."
+        case .newerVersion: return "A newer version of Kopi made that backup. Update Kopi to restore it."
         }
     case let error as AssetStoreError:
         switch error {

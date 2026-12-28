@@ -19,13 +19,20 @@ struct ComparisonView: View {
                     StatePanel(symbol: "equal", title: "No differences", message: "Both cards contain the same text.")
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) { ForEach(comparison.result.lines) { line($0) } }
-                            .textSelection(.enabled)
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(comparison.rows) { row in
+                                switch row {
+                                case .line(let content): line(content)
+                                case .equalLines(let count, _): equalLines(count)
+                                }
+                            }
+                        }
+                        .textSelection(.enabled)
                     }
                     .background(KopiTheme.insetSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 if comparison.result.isCut {
-                    Text("Only the first \(TextComparison.lineLimit.formatted()) lines were compared.")
+                    Text("The texts differ in more than \(TextComparison.lineLimit.formatted()) lines. Only the first of them are shown.")
                         .font(.system(size: 11)).foregroundStyle(KopiTheme.secondaryText)
                 }
             }
@@ -44,6 +51,13 @@ struct ComparisonView: View {
         .font(.system(size: 12, weight: .medium))
         .frame(maxWidth: 300, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+
+    private func equalLines(_ count: Int) -> some View {
+        Text("\(count.formatted()) equal lines")
+            .font(.system(size: 10.5, weight: .medium)).foregroundStyle(KopiTheme.secondaryText)
+            .frame(maxWidth: .infinity).padding(.vertical, 5)
+            .background(KopiTheme.controlSurface.opacity(0.6))
     }
 
     private func line(_ line: TextComparison.Line) -> some View {

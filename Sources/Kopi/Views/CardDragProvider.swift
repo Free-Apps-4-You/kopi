@@ -9,7 +9,8 @@ struct CardDragSource: Sendable {
     let kind: ClipboardItemKind
     let loadDetail: @Sendable () async -> ClipboardItemDetail?
     let readAsset: @Sendable (AssetReference) async -> Data?
-    let assetFileURL: @Sendable (AssetReference) -> URL
+    /// A stored file under a name somebody can make sense of.
+    let namedFile: @Sendable (AssetReference, String) async -> URL?
 }
 
 /// The `NSItemProvider` of one card.
@@ -44,17 +45,18 @@ enum CardDrag {
     ) {
         switch registration {
         case .file(let typeIdentifier):
-            provider.registerFileRepresentation(
+            // The address is what this type stands for. Registered as a file representation, the
+            // contents of the file were handed over in its place, and nobody could make sense of them.
+            provider.registerDataRepresentation(
                 forTypeIdentifier: typeIdentifier,
-                fileOptions: [],
                 visibility: .all
             ) { completion in
                 Task.detached {
                     guard case .file(let url)? = await resolve(registration, in: source) else {
-                        completion(nil, false, CardDragError.unavailable)
+                        completion(nil, CardDragError.unavailable)
                         return
                     }
-                    completion(url, false, nil)
+                    completion(url.dataRepresentation, nil)
                 }
                 return nil
             }
@@ -99,8 +101,16 @@ enum CardDrag {
         case .file(let url):
             return .file(url)
         case .assetFile(let reference):
-            return .file(source.assetFileURL(reference))
+            return await source.namedFile(reference, fileName(of: reference, in: detail)).map(Resolved.file)
         }
+    }
+
+    /// The name of a file that is only left in Kopi's own storage, where it is called by a digest.
+    nonisolated private static func fileName(of reference: AssetReference, in detail: ClipboardItemDetail) -> String {
+        if let file = detail.fileReferences.first { return file.displayName }
+        let name = CardExport.fileName(for: detail.summary)
+        let fileExtension = (reference.relativePath as NSString).pathExtension
+        return fileExtension.isEmpty ? name : "\(name).\(fileExtension)"
     }
 }
 

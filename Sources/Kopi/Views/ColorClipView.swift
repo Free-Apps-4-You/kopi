@@ -26,6 +26,7 @@ struct ColorInspector: View {
             ColorSwatch(color: color).frame(height: 64)
             valueRow("HEX", value: color.hexString)
             valueRow("RGB", value: color.rgbString)
+            valueRow("HSL", value: color.hslString)
         }
     }
 

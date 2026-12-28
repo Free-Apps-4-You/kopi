@@ -29,10 +29,7 @@ extension HistoryStore {
                 guard let summary = try Self.summaryRow(db, id: itemID)?.summary() else { continue }
                 // Copied as rows, not as a card: loading a card fails when part of it is
                 // missing, and a damaged card is one the user must be able to delete.
-                let rows = try Self.itemTables.flatMap { table, key in
-                    try Row.fetchAll(db, sql: "SELECT * FROM \(table) WHERE \(key) = ?", arguments: [itemID.rawValue])
-                        .map { StoredRow(table: table, row: $0) }
-                }
+                let rows = try StoredRow.all(of: itemID.rawValue, in: db)
                 try db.execute(
                     sql: "INSERT OR REPLACE INTO clip_trash(item_id, deleted_at, summary, content) VALUES (?, ?, ?, ?)",
                     arguments: [itemID.rawValue, now.timeIntervalSinceReferenceDate,
@@ -55,9 +52,14 @@ extension HistoryStore {
 
     /// Puts deleted cards back where they were, with their label, pin, shelf and age.
     /// Reports the cards that could be restored.
+    ///
+    /// A card whose time is over, or would be within a day, starts a new period: whoever brings a
+    /// card back does not expect the next round of upkeep to remove it for good.
     @discardableResult
-    public func restoreFromTrash(_ itemIDs: [ClipboardItemID]) async throws -> [ClipboardItemID] {
+    public func restoreFromTrash(_ itemIDs: [ClipboardItemID], now: Date = Date()) async throws -> [ClipboardItemID] {
         try await pool.write { db in
+            let cutoff = try Self.retentionValue(db).expirationCutoff(now: now)?.addingTimeInterval(24 * 60 * 60)
+            let session = try Self.currentSessionID(db)
             var restored: [ClipboardItemID] = []
             for itemID in itemIDs {
                 guard let content = try Data.fetchOne(db, sql: "SELECT content FROM clip_trash WHERE item_id = ?", arguments: [itemID.rawValue]) else { continue }
@@ -72,10 +74,8 @@ extension HistoryStore {
                     try row.insert(db)
                 }
                 try db.execute(sql: "DELETE FROM clip_trash WHERE item_id = ?", arguments: [itemID.rawValue])
-                if let row = try Row.fetchOne(db, sql: "SELECT row_id, search_text_folded FROM clip_item WHERE id = ?", arguments: [itemID.rawValue]) {
-                    try Self.indexSearchText(db, rowID: row["row_id"], foldedText: row["search_text_folded"])
-                    restored.append(itemID)
-                }
+                try Self.settle(db, itemID: itemID.rawValue, session: session, cutoff: cutoff, renewedAt: now)
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM clip_item WHERE id = ?)", arguments: [itemID.rawValue]) == true { restored.append(itemID) }
             }
             return restored
         }
@@ -88,6 +88,23 @@ extension HistoryStore {
                 guard let summary = try? JSONDecoder().decode(ClipboardItemSummary.self, from: row["summary"] as Data) else { return nil }
                 return DeletedClipboardItem(summary: summary, deletedAt: Date(timeIntervalSinceReferenceDate: row["deleted_at"]))
             }
+        }
+    }
+
+    /// Takes what was read in images out of the deleted ones too, so it does not come back with them.
+    static func removeRecognizedTextFromTrash(_ db: Database) throws {
+        for itemID in try String.fetchAll(db, sql: "SELECT item_id FROM clip_trash") {
+            guard let content = try Data.fetchOne(db, sql: "SELECT content FROM clip_trash WHERE item_id = ?", arguments: [itemID]) else { continue }
+            var rows = try StoredRow.decode(content)
+            guard let index = rows.firstIndex(where: { $0.table == "clip_item" }), case .text("image")? = rows[index].values["kind"],
+                  case .text? = rows[index].values["recognized_text"] else { continue }
+            func text(_ column: String) -> String? { if case .text(let value)? = rows[index].values[column] { value } else { nil } }
+            let names = text("file_names_json").flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
+            let searchText = ClipboardSearchText.searchText(text: nil, url: nil, label: text("label"), fileNames: names)
+            rows[index].values["recognized_text"] = .null
+            rows[index].values["search_text"] = .text(searchText)
+            rows[index].values["search_text_folded"] = .text(ClipboardSearchText.folded(searchText))
+            try db.execute(sql: "UPDATE clip_trash SET content = ? WHERE item_id = ?", arguments: [try StoredRow.encode(rows), itemID])
         }
     }
 
@@ -122,17 +139,23 @@ extension HistoryStore {
             try db.execute(sql: "DELETE FROM clip_trash")
         }
     }
+}
 
-    /// Everything a card consists of, in the order a restore inserts it, so that every
-    /// reference finds its target. The assets themselves never leave their table.
+/// One database row, independent of the columns the table has by the time it is restored.
+struct StoredRow: Codable {
+    /// Everything a card consists of, in the order it is put back, so that every reference finds
+    /// its target. The assets themselves never leave their table.
     private static let itemTables: [(table: String, key: String)] = [
         ("clip_item", "id"), ("clip_item_source", "item_id"), ("clip_asset_reference", "item_id"),
         ("clip_representation", "item_id"), ("clip_file", "item_id")
     ]
-}
 
-/// One database row, independent of the columns the table has by the time it is restored.
-private struct StoredRow: Codable {
+    static func all(of itemID: String, in db: Database) throws -> [StoredRow] {
+        try itemTables.flatMap { table, key in
+            try Row.fetchAll(db, sql: "SELECT * FROM \(table) WHERE \(key) = ?", arguments: [itemID]).map { StoredRow(table: table, row: $0) }
+        }
+    }
+
     enum Value: Codable {
         case null
         case integer(Int64)

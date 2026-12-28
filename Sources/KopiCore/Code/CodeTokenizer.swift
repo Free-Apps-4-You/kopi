@@ -48,6 +48,12 @@ private struct Syntax {
     var isMarkup = false
     /// Shell variables: `$name` and `${name}` are types.
     var marksDollarIdentifiers = false
+    /// Style sheets: the name before a colon is a type.
+    var marksProperties = false
+    /// `#` opens a comment only where a word could begin.
+    var hashStartsWord = false
+    /// `#` opens a comment only with a space behind it.
+    var hashNeedsSpace = false
 
     static func `for`(_ language: CodeLanguage) -> Syntax {
         switch language {
@@ -66,6 +72,7 @@ private struct Syntax {
             syntax.lineComments = ["//"]
             syntax.blockComments = [("/*", "*/")]
             syntax.stringDelimiters = ["`", "\"", "'"]
+            syntax.multilineStrings = ["`"]
             syntax.keywords = javascriptKeywords
             syntax.typeWords = javascriptTypeWords
             syntax.marksCapitalisedTypes = true
@@ -90,6 +97,22 @@ private struct Syntax {
             syntax.stringDelimiters = ["\"", "'"]
             syntax.keywords = shellKeywords
             syntax.marksDollarIdentifiers = true
+            syntax.hashStartsWord = true
+            return syntax
+        case .css:
+            var syntax = Syntax()
+            syntax.blockComments = [("/*", "*/")]
+            syntax.stringDelimiters = ["\"", "'"]
+            syntax.keywords = ["important", "media", "import", "supports", "keyframes", "charset"]
+            syntax.marksProperties = true
+            return syntax
+        case .sql:
+            var syntax = Syntax()
+            syntax.lineComments = ["--"]
+            syntax.blockComments = [("/*", "*/")]
+            syntax.stringDelimiters = ["'", "\"", "`"]
+            syntax.multilineStrings = ["'"]
+            syntax.keywords = sqlKeywords
             return syntax
         case .html, .xml:
             var syntax = Syntax()
@@ -103,6 +126,8 @@ private struct Syntax {
             syntax.blockComments = [("/*", "*/")]
             syntax.stringDelimiters = ["`", "\"", "'"]
             syntax.marksCapitalisedTypes = true
+            syntax.hashStartsWord = true
+            syntax.hashNeedsSpace = true
             return syntax
         }
     }
@@ -152,6 +177,16 @@ private struct Syntax {
     ]
 
     private static let jsonKeywords: Set<String> = ["true", "false", "null"]
+
+    private static let sqlKeywords: Set<String> = [
+        "select", "from", "where", "and", "or", "not", "in", "is", "null", "as", "on", "join", "left", "right", "inner",
+        "outer", "full", "cross", "group", "by", "order", "having", "limit", "offset", "union", "all", "distinct", "insert",
+        "into", "values", "update", "set", "delete", "create", "alter", "drop", "table", "view", "index", "database",
+        "function", "procedure", "trigger", "schema", "primary", "key", "foreign", "references", "unique", "default",
+        "constraint", "check", "add", "column", "if", "exists", "case", "when", "then", "else", "end", "between", "like",
+        "asc", "desc", "with", "returning", "begin", "commit", "rollback", "true", "false", "using", "over", "partition",
+        "int", "integer", "text", "varchar", "bigint", "boolean", "timestamp", "date", "uuid", "serial", "numeric"
+    ]
 
     private static let shellKeywords: Set<String> = [
         "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function",
@@ -233,7 +268,9 @@ private struct Scanner {
         }
         if Syntax.isIdentifierStart(character) {
             let end = identifierEnd(from: index)
-            if let tokenClass = classification(of: String(characters[index..<end])) {
+            if syntax.marksProperties, let end = propertyEnd(at: index) {
+                classify(.type, from: index, to: end)
+            } else if let tokenClass = classification(of: String(characters[index..<end])) {
                 classify(tokenClass, from: index, to: end)
             } else {
                 index = end
@@ -276,14 +313,33 @@ private struct Scanner {
     }
 
     private func lineCommentEnd(at index: Int) -> Int? {
-        for comment in syntax.lineComments where matches(at: index, literal: comment) {
+        for comment in syntax.lineComments where matches(at: index, literal: comment) && opensComment(comment, at: index) {
             var cursor = index + comment.count
-            while cursor < characters.count, characters[cursor] != "\n" {
+            while cursor < characters.count, !characters[cursor].isNewline {
                 cursor += 1
             }
             return cursor
         }
         return nil
+    }
+
+    /// `https://` is no comment, and neither is the `#` of `$#` or of a colour.
+    private func opensComment(_ comment: String, at index: Int) -> Bool {
+        let previous = index > 0 ? characters[index - 1] : " "
+        if comment == "//" { return previous != ":" }
+        guard comment == "#", syntax.hashStartsWord else { return true }
+        guard previous.isWhitespace || previous == ";" else { return false }
+        return !syntax.hashNeedsSpace || character(after: index)?.isWhitespace != false
+    }
+
+    /// The end of `margin-top` in `margin-top: 4px`.
+    private func propertyEnd(at index: Int) -> Int? {
+        var end = index
+        while end < characters.count, characters[end].isLetter || characters[end].isNumber || characters[end] == "-" || characters[end] == "_" { end += 1 }
+        var next = end
+        while next < characters.count, characters[next] == " " { next += 1 }
+        guard next + 1 < characters.count, characters[next] == ":", characters[next + 1].isWhitespace || characters[next + 1].isNumber || characters[next + 1] == "#" else { return nil }
+        return end
     }
 
     // MARK: - Strings
@@ -303,7 +359,7 @@ private struct Scanner {
             if matches(at: cursor, literal: delimiter) {
                 return cursor + delimiter.count
             }
-            if !multiline, characters[cursor] == "\n" {
+            if !multiline, characters[cursor].isNewline {
                 return cursor
             }
             cursor += 1
@@ -367,7 +423,7 @@ private struct Scanner {
                 let quote = characters[cursor]
                 let stringStart = cursor
                 cursor += 1
-                while cursor < characters.count, characters[cursor] != quote, characters[cursor] != "\n" {
+                while cursor < characters.count, characters[cursor] != quote, !characters[cursor].isNewline {
                     cursor += 1
                 }
                 let stringEnd = min(characters.count, cursor + 1)

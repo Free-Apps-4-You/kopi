@@ -41,13 +41,15 @@ struct TemplateFillView: View {
                 HStack {
                     Spacer()
                     Button("Cancel") { model.templateDraft = nil }.buttonStyle(KopiActionButtonStyle())
-                    Button("Copy") { Task { await model.copyTemplate(draft) } }
+                    Button(draft.pastes ? "Paste" : "Copy") { Task { await model.copyTemplate(draft) } }
                         .buttonStyle(KopiActionButtonStyle(isPrimary: true))
                         .keyboardShortcut(.return, modifiers: .command)
                 }
             }
         }
         .onAppear { focusedField = draft.template.fields.first?.id }
+        // Still open from the last time, with what was filled in already.
+        .onChange(of: model.revealToken) { focusedField = draft.template.fields.first { (draft.values[$0.name] ?? "").isEmpty }?.id ?? draft.template.fields.first?.id }
     }
 
     private func value(of field: SnippetTemplate.Field) -> Binding<String> {

@@ -22,7 +22,7 @@ struct PreviewOverlay: View {
                 OverlayBackdrop { model.closePreview() }
                 OverlaySurface {
                     VStack(alignment: .leading, spacing: 10) {
-                        PreviewCloseBar { model.closePreview() }
+                        PreviewCloseBar(facts: isColor(preview) ? nil : preview.facts) { model.closePreview() }
                         if preview.detail?.summary.kind == .image, !preview.isLoading, preview.error == nil {
                             image(preview)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -47,17 +47,18 @@ struct PreviewOverlay: View {
         .onChange(of: preview.itemID) { zoom.value = 1 }
     }
 
+    private func isColor(_ preview: PanelViewModel.PreviewState) -> Bool {
+        guard let kind = preview.detail?.summary.kind, kind == .text || kind == .richText else { return false }
+        return ClipboardColor.parse(preview.text) != nil
+    }
+
     private func focusSize(_ preview: PanelViewModel.PreviewState, available: CGSize) -> CGSize {
         if let image = preview.image {
             return FocusPreviewSizing.image(CGSize(width: image.width, height: image.height), available: available)
         }
         let detail = preview.detail
         let summary = detail?.summary ?? model.summary(for: preview.itemID)
-        if let detail, (detail.summary.kind == .text || detail.summary.kind == .richText),
-           ClipboardColor.parse(preview.text) != nil {
-            return CGSize(width: min(360, max(180, available.width - 48)),
-                          height: min(270, max(122, available.height - 48)))
-        }
+        if isColor(preview) { return FocusPreviewSizing.color(available: available) }
         if detail?.summary.kind == .richText, let document = model.previews.richText(for: preview.itemID) {
             return FocusPreviewSizing.richText(document, available: available)
         }
@@ -204,6 +205,11 @@ struct PreviewOverlay: View {
             if preview.text.contains("{{"), SnippetTemplate(preview.text) != nil {
                 Button { Task { await model.fillTemplate(preview.itemID) } } label: { Label("Fill In", systemImage: "text.badge.plus") }
                     .kopiTooltip("Fill in the blanks and copy")
+            }
+            if summary?.kind == .link {
+                Button { commands.open(preview.itemID) } label: { Label("Open", systemImage: "safari") }.kopiTooltip("Open (⌘O)")
+                Button { Task { await model.showQRCode(of: preview.itemID) } } label: { Label("QR Code", systemImage: "qrcode") }
+                    .kopiTooltip("Show as a QR code for your phone")
             }
             Button { Task { await model.beginEditing(preview.itemID) } } label: { Label("Edit", systemImage: "pencil") }
                 .kopiTooltip("Edit (⌘E)")

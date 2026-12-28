@@ -18,6 +18,10 @@ enum ScreenGeometry {
         return fallback
     }
 
+    /// The screen a point is on. The very top edge belongs to it as well, which is where the pointer
+    /// is when it was pushed against it, and which a rectangle does not count as inside.
+    static func screen(at point: CGPoint) -> NSScreen? { NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } }
+
     static let fallback = PanelDisplayGeometry(
         frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
         visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)

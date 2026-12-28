@@ -8,7 +8,7 @@ import KopiCore
 /// it safe.
 final class RichCardText: @unchecked Sendable {
     /// More than a card can show at any width the panel has.
-    private static let characterLimit = 1200
+    static let characterLimit = 1200
 
     let attributed: NSAttributedString
 

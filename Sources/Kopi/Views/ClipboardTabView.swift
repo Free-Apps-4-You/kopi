@@ -65,7 +65,7 @@ struct ClipboardTabView: View {
             StatePanel(
                 symbol: "magnifyingglass",
                 title: "No matches",
-                message: "No cards match “\(model.queryText)”. You can also narrow a search with \(SearchSyntax.examples.prefix(3).joined(separator: ", ")) or \(SearchSyntax.examples[3]).",
+                message: "No cards match “\(model.queryText)”. Words are found in any order; quotes keep them together. \(SearchSyntax.examples.prefix(2).joined(separator: ", ")) or \(SearchSyntax.examples[3]) narrow a search down.",
                 actionTitle: "Clear Search"
             ) {
                 model.queryText = ""
@@ -476,8 +476,8 @@ struct ClipboardCardView: View, Equatable {
             } else {
                 CardMark(symbol: KindBadge.symbol(for: item.kind), title: item.kind.displayName, isOverPicture: item.kind == .image)
             }
-            if let highlight = preview.code, color == nil {
-                CodeLanguageBadge(language: highlight.language)
+            if let code = preview.code, color == nil {
+                CodeLanguageBadge(language: code.highlight.language)
             }
             if item.isEdited {
                 Image(systemName: "pencil")
@@ -540,6 +540,7 @@ struct ClipboardCardView: View, Equatable {
 
     private var metaText: String? {
         if title == nil, let label = item.label, !label.isEmpty { return label }
+        if item.kind == .image, let name = item.fileNames.first { return name }
         if let folder { return folder.name }
         if let source = item.sourceApp?.kopiDisplayName { return source }
         if item.kind == .files, item.fileCount > 1 { return "\(item.fileCount) items" }
@@ -561,11 +562,19 @@ struct ClipboardCardView: View, Equatable {
             Menu("Copy As") {
                 Button("Formatted Text From Markdown") { Task { await model.copyRenderedMarkdown(item.id) } }
                 Divider()
-                ForEach(TextTransform.allCases) { transform in
-                    Button(transform.displayName) { Task { await model.copyPlainText(item.id, transform: transform) } }
+                ForEach(TextTransform.Group.allCases) { group in
+                    Menu(group.displayName) {
+                        ForEach(group.transforms) { transform in
+                            Button(transform.displayName) { Task { await model.copyPlainText(item.id, transform: transform) } }
+                        }
+                    }
                 }
             }
-            if item.excerpt.contains("{{") {
+            // The beginning of a longer text would only make a code that says half of it.
+            if !item.excerpt.hasSuffix("…") {
+                Button("Show QR Code", systemImage: "qrcode") { Task { await model.showQRCode(of: item.id) } }
+            }
+            if item.excerpt.contains("{{") || preview.hasBlanks {
                 Button("Fill In and Copy…", systemImage: "text.badge.plus") { Task { await model.fillTemplate(item.id) } }
             }
         case .image:
@@ -583,6 +592,7 @@ struct ClipboardCardView: View, Equatable {
         if let color {
             Button("Copy as HEX") { Task { await model.copyColorValue(color.hexString) } }
             Button("Copy as RGB") { Task { await model.copyColorValue(color.rgbString) } }
+            Button("Copy as HSL") { Task { await model.copyColorValue(color.hslString) } }
         }
         Button("Add to Paste Queue", systemImage: "list.number") { model.queueForPasting([item.id]) }
         Divider()
@@ -613,8 +623,8 @@ struct ClipboardCardView: View, Equatable {
         else { choose() }
     }
 
-    /// Copies the card and moves the selection to it, so Return takes the same card again. The
-    /// panel stays open for the next one, unless cards are pasted directly.
+    /// Copies the card and moves the selection to it, which is what a copy that is not complete is
+    /// about. After any other the panel folds away.
     private func choose() {
         model.selectForPaste(item.id)
         commands.choose(item.id)
@@ -683,6 +693,8 @@ private struct ExpandedCardContent: View {
             let highlight = await previews.codeHighlight(for: item, text: loaded?.plainText ?? item.excerpt)
             guard !Task.isCancelled else { return }
             code.value = highlight
+        } else if item.kind == .richText {
+            await previews.load(item, isWhole: true)
         } else if item.kind == .image {
             let large = await previews.largeImage(for: item)
             guard !Task.isCancelled else { return }

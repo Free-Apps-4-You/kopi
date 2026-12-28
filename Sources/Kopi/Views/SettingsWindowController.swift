@@ -60,6 +60,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         revealGeneration = UUID()
         WindowTransition.clear(window?.contentView)
         window?.alphaValue = 1
+        // Opened again, the window would still be waiting for a shortcut and take the next key for it.
+        model?.setRecording(nil)
     }
 
     private func makeWindow(model: SettingsViewModel) -> NSWindow {

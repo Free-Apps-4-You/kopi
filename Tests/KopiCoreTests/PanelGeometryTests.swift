@@ -218,6 +218,18 @@ struct PanelGeometryTests {
         #expect(PanelGeometry.displayIndex(containing: CGPoint(x: 4000, y: 60), in: []) == nil)
     }
 
+    @Test("The topmost row of a display belongs to it, also below another display")
+    func topRow() {
+        let lower = PanelDisplayGeometry(frame: CGRect(x: 0, y: 0, width: 1512, height: 982), visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 944))
+        let upper = PanelDisplayGeometry(frame: CGRect(x: 0, y: 982, width: 1920, height: 1080), visibleFrame: CGRect(x: 0, y: 982, width: 1920, height: 1056))
+        for displays in [[lower, upper], [upper, lower]] {
+            let index = displays[0].frame == lower.frame ? 0 : 1
+            #expect(PanelGeometry.displayIndex(containing: CGPoint(x: 700, y: 982), in: displays) == index)
+            #expect(PanelGeometry.displayIndex(containing: CGPoint(x: 700, y: 983), in: displays) == 1 - index)
+            #expect(PanelGeometry.displayIndex(containing: CGPoint(x: 700, y: 2062), in: displays) == 1 - index)
+        }
+    }
+
     @Test("Placement on a second display is relative to that display")
     func placementOnSecondDisplay() {
         let placement = PanelGeometry.placement(for: Self.external)

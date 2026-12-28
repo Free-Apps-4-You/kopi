@@ -125,10 +125,7 @@ struct ClipboardInspiredFeaturesTests {
 
     @Test @MainActor func filtersResetSelectionAndHomeClearsTheAppWithoutDuplicatingColorCopies() async throws {
         let capture = try await CaptureHarness()
-        let domain = "kopi-features-tests-\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: domain))
-        defer { defaults.removePersistentDomain(forName: domain) }
-        let settings = KopiSettingsStore(defaults: defaults)
+        let settings = KopiSettingsStore(defaults: MemoryDefaults())
         let notes = NotesTabViewModel(client: NotesAutomationClient(runner: FakeNotesRunner.sample(), permission: FixedPermissionChecker(.authorized)), service: capture.service, settings: settings)
         let panel = PanelViewModel(store: capture.workspace.store, service: capture.service,
             search: ClipboardSearchController(store: capture.workspace.store, debounceInterval: .zero), captureStatus: capture.status,

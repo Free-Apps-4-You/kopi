@@ -37,6 +37,8 @@ final class PanelViewModel: ObservableObject {
         var image: CGImage?
         /// Highlight of the text when the card reads as code.
         var code: CodeHighlight?
+        /// How long the text or how large the picture is.
+        var facts: String?
         /// The text on show, cut to a length that can be laid out without a pause.
         var text = ""
         var isTextCut = false
@@ -160,6 +162,8 @@ final class PanelViewModel: ObservableObject {
 
     /// What the capture loop is doing, shown in the footer.
     @Published private(set) var captureState: ClipboardCaptureState = .idle
+    /// Why the last copy could not be saved, for as long as that is so.
+    @Published private(set) var captureFailure: String?
     /// The header offers a close button while clicking outside does not dismiss the panel.
     @Published private(set) var showsCloseButton = false
     @Published private(set) var usesCompactCards = false
@@ -197,6 +201,8 @@ final class PanelViewModel: ObservableObject {
     }
     /// Two texts held against each other.
     @Published var comparison: ComparisonState?
+    @Published var qrCode: QRCodeState?
+    @Published var showsPasteQueue = false
     @Published var showsRecentlyDeleted = false
     let recentlyDeleted: RecentlyDeletedModel
     let pasteQueue: PasteQueueModel
@@ -212,6 +218,13 @@ final class PanelViewModel: ObservableObject {
 
     /// Set by the window layer: the Notes section offers Settings for folder selection.
     var onSettingsRequested: (() -> Void)?
+    /// Set by the window layer: what is on the clipboard now is meant for the application in front.
+    var onPasteRequested: (() -> Void)?
+    /// Set by the window layer: something was copied, and the panel makes way for pasting it. The text
+    /// says what it was.
+    var onCopied: ((String) -> Void)?
+    /// Something was added that did not come from the clipboard being observed.
+    var onCollected: (() -> Void)?
 
     let store: HistoryStore
     let service: ClipboardService
@@ -231,6 +244,8 @@ final class PanelViewModel: ObservableObject {
     private var copyCount = 0
     private var captureSubscription: AnyCancellable?
     private var captureSignalSubscription: AnyCancellable?
+    private var captureFailureSubscription: AnyCancellable?
+    private var passwordDraftSubscription: AnyCancellable?
     private var settingsSubscription: AnyCancellable?
     private var captureReloadTask: Task<Void, Never>?
     private var pendingCaptureReload = false
@@ -278,9 +293,13 @@ final class PanelViewModel: ObservableObject {
             }
         passwords.onCopy = { [weak self, service] password in
             _ = try await service.copyConfidentialToPasteboard(password)
-            self?.showStatus("Password copied. It leaves the clipboard in 45 seconds")
+            self?.didCopy("Password copied. It leaves the clipboard in 45 seconds")
         }
         passwords.onRequestCancel = { [weak self] in self?.requestLeavingEditor {} }
+        // Its fields had the keyboard, which goes back to the search field.
+        passwordDraftSubscription = passwords.$draft.map { $0 != nil }.removeDuplicates().dropFirst().filter { !$0 }.sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.focusRequest += 1 }
+        }
         settingsSubscription = settings.$settings
             .removeDuplicates()
             .sink { [weak self] updated in
@@ -293,9 +312,15 @@ final class PanelViewModel: ObservableObject {
             }
         recentlyDeleted.onRestore = { [weak self] restored in
             guard let self, !restored.isEmpty else { return }
-            self.pendingDeletions.removeAll { restored.contains($0.id) }
+            self.forgetDeletions(restored)
             await self.reloadAll()
             self.showStatus(restored.count == 1 ? "Restored" : "Restored \(restored.count) cards")
+        }
+        recentlyDeleted.onRemove = { [weak self] removed in self?.forgetDeletions(removed) }
+        pasteQueue.copySnippet = { [weak self] itemID in
+            guard let self, let draft = await self.snippet(of: itemID), draft.template.fields.isEmpty else { return false }
+            try await self.write(draft)
+            return true
         }
         captureSubscription = captureStatus.$state
             .removeDuplicates()
@@ -304,6 +329,9 @@ final class PanelViewModel: ObservableObject {
                     self?.captureState = state
                 }
             }
+        captureFailureSubscription = captureStatus.$failure.removeDuplicates().sink { [weak self] reason in
+            MainActor.assumeIsolated { self?.captureFailure = reason }
+        }
         captureSignalSubscription = captureStatus.$latestCapture
             .compactMap { $0 }
             .sink { [weak self] _ in
@@ -378,7 +406,7 @@ final class PanelViewModel: ObservableObject {
         return CardDragSource(itemID: item.id, kind: item.kind,
             loadDetail: { try? await store.detail(for: item.id) },
             readAsset: { try? await assets.readData(for: $0) },
-            assetFileURL: { assets.fileURL(for: $0) })
+            namedFile: { try? await assets.exportedFile(for: $0, named: $1) })
     }
 
     func assetData(for reference: AssetReference) async -> Data? {
@@ -460,6 +488,8 @@ final class PanelViewModel: ObservableObject {
     func showSearch(_ text: String) {
         requestLeavingEditor { [weak self] in
             guard let self else { return }
+            // Nothing may cover what was searched for.
+            while self.hasSheet { self.closeSheet() }
             self.performSetSection(.all)
             self.performSetSourceApp(nil)
             self.performSetSource(nil)
@@ -529,7 +559,7 @@ final class PanelViewModel: ObservableObject {
     func panelDidReveal() {
         isEntrancePlaying = true
         revealToken += 1
-        focusRequest += 1
+        if !sheetTakesText { focusRequest += 1 }
     }
 
     /// Called by the content once its entrance has played. A capture that landed
@@ -557,7 +587,13 @@ final class PanelViewModel: ObservableObject {
         passwords.setVisible(false)
         isEntrancePlaying = false
         searchTask?.cancel()
+        // What somebody filled in halfway stays: the rest may be waiting in another application.
+        let template = templateDraft?.hasChanges == true ? templateDraft : nil
+        let folder = folderDraft?.folder.normalizedName.isEmpty == false ? folderDraft : nil
         closeOverlays()
+        templateDraft = template
+        if template == nil { folderDraft = folder }
+        notes.closePreview()
         clearSearchText()
         expandedItemID = nil
         // The next opening starts at the top, with a page that is quick to show.
@@ -576,6 +612,12 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
+    /// The panel is gone from the screen.
+    func panelDidDisappear() {
+        guard !isOpen else { return }
+        clearSearchText()
+    }
+
     func setSection(_ section: PanelSection) {
         requestLeavingEditor { [weak self] in self?.performSetSection(section) }
     }
@@ -584,6 +626,7 @@ final class PanelViewModel: ObservableObject {
         searchTask?.cancel()
         pendingCaptureReload = false
         self.section = section
+        listToken += 1
         closeOverlays()
         notes.closePreview()
         passwords.setVisible(isOpen && section == .passwords)
@@ -600,6 +643,14 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
+    /// Shows the tab `step` places further on, and begins again after the last one.
+    func showSection(_ step: Int) {
+        let sections = PanelSection.allCases
+        guard let index = sections.firstIndex(of: section) else { return }
+        setSection(sections[(index + step + sections.count) % sections.count])
+        focusRequest += 1
+    }
+
     /// The sub row toggles: picking the selected chip again returns to plain history.
     func toggleSource(_ source: PanelSource) {
         setSource(self.source == source ? nil : source)
@@ -611,6 +662,8 @@ final class PanelViewModel: ObservableObject {
     private func performSetSource(_ source: PanelSource?) {
         guard self.source != source else { return }
         self.source = source
+        // Every shelf begins at its beginning, also one that was scrolled the last time.
+        listToken += 1
         selectedFolderID = nil
         marks.clear()
         closePreview(); notes.closePreview(); passwords.lock()
@@ -623,6 +676,7 @@ final class PanelViewModel: ObservableObject {
         requestLeavingEditor { [weak self] in
             guard let self, self.source == .collection, self.selectedFolderID != folderID else { return }
             self.selectedFolderID = folderID
+            self.listToken += 1
             self.marks.clear()
             self.closePreview()
             Task { await self.reload(self.listScope) }
@@ -654,7 +708,7 @@ final class PanelViewModel: ObservableObject {
     func copyColorValue(_ value: String) async -> Bool {
         do {
             _ = try await service.copyPlainTextToPasteboard(value)
-            showStatus("Color value copied")
+            didCopy("Color value copied")
             return true
         } catch {
             report(error: error)
@@ -666,6 +720,7 @@ final class PanelViewModel: ObservableObject {
     /// retention period ended.
     func historyDidChange() {
         handleCaptureSignal()
+        Task { await pasteQueue.forgetMissingCards() }
     }
 
     /// Loads the cards the panel would show, so the next open can be immediate.
@@ -727,6 +782,19 @@ final class PanelViewModel: ObservableObject {
             previewTurn = direction == .left || direction == .up ? -1 : 1
             Task { await openPreview(itemID) }
         }
+    }
+
+    /// Everything that puts something on the clipboard ends here, unless it is pasted right away.
+    func didCopy(_ message: String) {
+        guard let onCopied else { return showStatus(message) }
+        // What was said before is settled by this, except that a deletion can still be undone.
+        if statusMessage?.offersUndo != true { statusMessage = nil }
+        onCopied(message)
+    }
+
+    /// Half of the files is not what was meant, so that is said where another card can be chosen.
+    func didCopy(_ copy: CardCopy) {
+        if copy.isComplete { didCopy(copy.message) } else { showStatus(copy.message, isError: true) }
     }
 
     /// Marks a card as just copied, for a moment.
@@ -995,6 +1063,8 @@ final class PanelViewModel: ObservableObject {
                 itemIDs.forEach(previews.invalidate)
                 return
             }
+            // Another deletion may have come to its end meanwhile; its time must not end this one's.
+            deletionTask?.cancel()
             pendingDeletions = deleted
             deletionTask = Task { [weak self] in
                 try? await Task.sleep(for: Self.undoWindow)
@@ -1024,6 +1094,10 @@ final class PanelViewModel: ObservableObject {
         do {
             let restored = try await store.restoreFromTrash(ids)
             await reloadAll()
+            guard !restored.isEmpty else {
+                showStatus(ids.count == 1 ? "This card was removed for good" : "These cards were removed for good", isError: true)
+                return
+            }
             if let first = restored.first, visibleCards.contains(where: { $0.id == first }) {
                 selection = first
                 scrollRequest = ScrollRequest(itemID: first)
@@ -1032,6 +1106,22 @@ final class PanelViewModel: ObservableObject {
         } catch {
             report(error: error)
         }
+    }
+
+    /// Cards that are back, or gone for good, cannot be brought back any more.
+    func forgetDeletions(_ itemIDs: [ClipboardItemID]? = nil) {
+        guard !pendingDeletions.isEmpty else { return }
+        pendingDeletions.removeAll { itemIDs?.contains($0.id) ?? true }
+        guard pendingDeletions.isEmpty else { return }
+        deletionTask?.cancel()
+        if statusMessage?.offersUndo == true { statusMessage = nil }
+    }
+
+    /// The history was cleared, along with everything that could have been brought back.
+    func historyWasCleared() async {
+        forgetDeletions()
+        await reloadAll()
+        await pasteQueue.forgetMissingCards()
     }
 
     /// Ends the chance to undo the last deletion, which also happens when Kopi quits. Whether
@@ -1054,7 +1144,7 @@ final class PanelViewModel: ObservableObject {
             _ = try await service.copyPlainTextToPasteboard(of: itemID, transform: transform)
             selectForPaste(itemID)
             markCopied(itemID)
-            showStatus(transform.map { "Copied: \($0.displayName)" } ?? "Copied as plain text")
+            didCopy(transform.map { "Copied: \($0.displayName)" } ?? "Copied as plain text")
         } catch {
             report(error: error)
         }
@@ -1065,6 +1155,7 @@ final class PanelViewModel: ObservableObject {
         guard !busyItems.contains(itemID) else { return }
         busyItems.insert(itemID)
         defer { busyItems.remove(itemID) }
+        let opening = openingToken
         do {
             guard let asset = try await store.detail(for: itemID)?.representations.first(where: { $0.kind.isImage })?.asset else {
                 throw ClipboardServiceError.nothingToWrite(itemID)
@@ -1082,7 +1173,8 @@ final class PanelViewModel: ObservableObject {
                 return
             }
             _ = try await service.copyPlainTextToPasteboard(text)
-            showStatus("Text in image copied")
+            // This can take so long that the panel was opened again for something else, and stays then.
+            if isOpen, openingToken != opening { showStatus("Text in image copied") } else { didCopy("Text in image copied") }
         } catch {
             report(error: error)
         }
@@ -1303,6 +1395,7 @@ final class PanelViewModel: ObservableObject {
             selectedFolderID = draft.folder?.id
             clearSearchText()
             await reload(.collection)
+            onCollected?()
             showStatus("Added to Collection")
         } catch {
             newItemDraft?.isSaving = false
@@ -1337,6 +1430,7 @@ final class PanelViewModel: ObservableObject {
             let result = try await service.captureClipboard(into: .collection)
             if let selectedFolderID { try await store.setFolder(selectedFolderID, for: [result.itemID]) }
             await reload(.collection)
+            onCollected?()
             showStatus(Self.collectionStatus(created: result.didCreateItem ? 1 : 0, collapsed: result.didCreateItem ? 0 : 1))
         } catch {
             await reload(listScope)
@@ -1363,7 +1457,9 @@ final class PanelViewModel: ObservableObject {
             }
         }
 
-        clearSearchText()
+        // Dropped among the cards of the collection it has to show up there. On the chip it must not
+        // take away the search the card was found with.
+        if isShowingCollection { clearSearchText() }
         var created = 0
         var collapsed = 0
         do {
@@ -1398,7 +1494,14 @@ final class PanelViewModel: ObservableObject {
         // A drop on the Collection chip arrives while other cards are on show.
         if listScope != .collection { await reload(listScope) }
         await reload(.collection)
-        showStatus(Self.collectionStatus(created: created, collapsed: collapsed))
+        onCollected?()
+        if created + collapsed == 0 {
+            showStatus("There is nothing in this that Kopi can keep", isError: true)
+        } else if let folder = folders.first(where: { $0.id == folderID }) {
+            showStatus(created + collapsed == 1 ? "Moved to \(folder.name)" : "Moved \(created + collapsed) items to \(folder.name)")
+        } else {
+            showStatus(Self.collectionStatus(created: created, collapsed: collapsed))
+        }
     }
 
     private static func collectionStatus(created: Int, collapsed: Int) -> String {
@@ -1457,7 +1560,7 @@ final class PanelViewModel: ObservableObject {
             guard previewRequestID == requestID else { return }
             preview?.code = code
         } else if summary.kind == .richText {
-            await previews.load(summary)
+            await previews.load(summary, isWhole: true)
             guard previewRequestID == requestID else { return }
         }
         if summary.kind == .image {
@@ -1467,6 +1570,11 @@ final class PanelViewModel: ObservableObject {
             if image == nil { preview?.error = "The image could not be decoded." }
         }
         preview?.isLoading = false
+        // Counting the words of a long text takes a moment, which nobody has to wait for.
+        guard let detail else { return }
+        let facts = await previews.facts(about: detail, code: preview?.code?.language)
+        guard previewRequestID == requestID else { return }
+        preview?.facts = facts
     }
 
     func closePreview() {
@@ -1570,6 +1678,8 @@ final class PanelViewModel: ObservableObject {
         folderDraft = nil
         templateDraft = nil
         comparison = nil
+        qrCode = nil
+        showsPasteQueue = false
         showsRecentlyDeleted = false
         closeEditor()
         presentation = .grid
@@ -1605,7 +1715,7 @@ final class PanelViewModel: ObservableObject {
         }
     }
 
-    private func storedRichText(of detail: ClipboardItemDetail) -> RichTextDocument? {
+    func storedRichText(of detail: ClipboardItemDetail) -> RichTextDocument? {
         if let data = detail.representation(.rtf)?.data {
             return RichTextCoding.document(fromRTF: data)
         }
@@ -1641,6 +1751,7 @@ final class PanelViewModel: ObservableObject {
 
     func showStatus(_ text: String, isError: Bool = false, offersUndo: Bool = false, duration: Duration = .seconds(4)) {
         statusMessage = StatusMessage(text: text, isError: isError, offersUndo: offersUndo)
+        if isOpen { Announcement.post(text) }
         statusTask?.cancel()
         statusTask = Task { [weak self] in
             try? await Task.sleep(for: duration)

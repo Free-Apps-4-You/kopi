@@ -30,14 +30,20 @@ enum RichTextCoding {
         let full = NSRange(location: 0, length: attributed.length)
         var insertions: [(location: Int, marker: String)] = []
         let string = attributed.string as NSString
+        // Counted along the way. Asking the text for the number of every item took a second for a
+        // list of a few thousand.
+        var counts: [ObjectIdentifier: Int] = [:]
         attributed.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
             guard let list = (value as? NSParagraphStyle)?.textLists.last else { return }
             var location = range.location
             while location < NSMaxRange(range) {
                 let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
-                if paragraph.location >= range.location, string.character(at: paragraph.location) != 0x09 {
-                    let number = attributed.itemNumber(in: list, at: paragraph.location)
-                    insertions.append((paragraph.location, "\t\(list.marker(forItemNumber: max(1, number)))\t"))
+                if paragraph.location >= range.location {
+                    let position = counts[ObjectIdentifier(list), default: 0]
+                    counts[ObjectIdentifier(list)] = position + 1
+                    if string.character(at: paragraph.location) != 0x09 {
+                        insertions.append((paragraph.location, "\t\(list.marker(forItemNumber: max(1, list.startingItemNumber) + position))\t"))
+                    }
                 }
                 location = max(NSMaxRange(paragraph), location + 1)
             }
@@ -88,6 +94,16 @@ enum RichTextCoding {
         return completed
     }
 
+    /// Fills blanks in without touching the formatting around them. What is filled in looks like the
+    /// blank did.
+    static func document(_ document: RichTextDocument, replacing replacements: [SnippetTemplate.Replacement]) -> RichTextDocument {
+        let text = NSMutableAttributedString(attributedString: attributedString(from: document))
+        for replacement in replacements where NSMaxRange(replacement.range) <= text.length {
+            text.replaceCharacters(in: replacement.range, with: replacement.text)
+        }
+        return Self.document(from: text)
+    }
+
     /// Whether the text carries anything beyond the editor's own default appearance.
     static func hasFormatting(_ attributed: NSAttributedString) -> Bool {
         var isFormatted = false
@@ -130,6 +146,24 @@ enum RichTextCoding {
         (try? attributed.data(from: NSRange(location: 0, length: attributed.length),
                               documentAttributes: [.documentType: NSAttributedString.DocumentType.html]))
             .flatMap { String(data: $0, encoding: .utf8) }
+            .map { withListStarts($0, from: attributed) }
+    }
+
+    /// Adds the numbers lists begin with, which AppKit does not write.
+    private static func withListStarts(_ html: String, from attributed: NSAttributedString) -> String {
+        var lists: [NSTextList] = [], seen = Set<ObjectIdentifier>()
+        attributed.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: attributed.length)) { value, _, _ in
+            for list in (value as? NSParagraphStyle)?.textLists ?? [] where seen.insert(ObjectIdentifier(list)).inserted { lists.append(list) }
+        }
+        guard lists.contains(where: { $0.startingItemNumber > 1 }) else { return html }
+        let tags = html.ranges(of: /<(ol|ul)\b/)
+        // They come in the same order, unless something interrupts a list.
+        guard tags.count == lists.count else { return html }
+        var result = html
+        for (tag, list) in zip(tags, lists).reversed() where list.startingItemNumber > 1 && html[tag] == "<ol" {
+            result.insert(contentsOf: " start=\"\(list.startingItemNumber)\"", at: tag.upperBound)
+        }
+        return result
     }
 
     /// Runs of text with the formatting the editor understands.
@@ -153,10 +187,44 @@ enum RichTextCoding {
             runs.append(RichTextDocument.Run(text: text, traits: traits, linkURL: link))
         }
         var document = RichTextDocument(runs: runs)
+        document.unformattedText = unformattedText(of: attributed)
         guard preservesEncodings else { return document }
         document.preservedRTF = rtf(of: attributed)
         document.preservedHTML = html(of: attributed)
         return document
+    }
+
+    /// The text with a tab between the cells of a table and a line for every row, which is what
+    /// spreadsheets take, or `nil` when the text as it is says the same.
+    private static func unformattedText(of attributed: NSAttributedString) -> String? {
+        let string = attributed.string as NSString
+        var hasCells = false
+        attributed.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: attributed.length)) { value, _, stop in
+            guard (value as? NSParagraphStyle)?.textBlocks.contains(where: { $0 is NSTextTableBlock }) == true else { return }
+            hasCells = true
+            stop.pointee = true
+        }
+        let picture = "\u{FFFC}"
+        guard hasCells else { return string.contains(picture) ? string.replacingOccurrences(of: picture, with: "") : nil }
+
+        var result = "", location = 0
+        var last: NSTextTableBlock?
+        while location < string.length {
+            let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
+            let cell = (attributed.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock
+            let isSameRow = cell != nil && cell?.table === last?.table && cell?.startingRow == last?.startingRow
+            if isSameRow, let cell, let last, cell.startingColumn != last.startingColumn {
+                result += String(repeating: "\t", count: max(1, cell.startingColumn - last.startingColumn))
+            } else if location > 0 {
+                result += "\n"
+            }
+            // A cell that reaches down from the row above leaves its place empty.
+            if !isSameRow, let cell { result += String(repeating: "\t", count: cell.startingColumn) }
+            result += string.substring(with: paragraph).trimmingCharacters(in: .newlines).replacingOccurrences(of: picture, with: "")
+            last = cell
+            location = max(NSMaxRange(paragraph), location + 1)
+        }
+        return string.hasSuffix("\n") && last == nil ? result + "\n" : result
     }
 
     /// Attributed string the editor edits and the preview draws.
@@ -185,39 +253,62 @@ enum RichTextCoding {
     ///
     /// - Parameter dropsPageBackground: Browsers copy the white, or black, of the page along with
     ///   the text, which then stood on its card in a white box. Where the text is only shown
-    ///   that is left out. The copy itself keeps it, and so does the editor, which saves what it
-    ///   holds.
+    ///   that is left out, and its colours are made to be read on a card. The copy itself keeps
+    ///   both, and so does the editor, which saves what it holds.
     static func displayString(from document: RichTextDocument, dropsPageBackground: Bool = false) -> NSAttributedString {
         let text = NSMutableAttributedString(attributedString: attributedString(from: document))
+        var legibleColors: [NSColor: NSColor] = [:]
         text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, span, _ in
             let foreground = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.deviceRGB)
             let style = attributes[.paragraphStyle] as? NSParagraphStyle
             var background = attributes[.backgroundColor] as? NSColor
-            let blockBackground = style?.textBlocks.compactMap(\.backgroundColor).first
-            if dropsPageBackground, blockBackground == nil, let color = background, isPageColor(color) {
+            guard style?.textBlocks.contains(where: { $0.backgroundColor != nil }) != true else { return }
+            if dropsPageBackground, let color = background, isPageColor(color) {
                 text.removeAttribute(.backgroundColor, range: span)
                 background = nil
-                // Chosen for that background, and possibly invisible without it. Greys follow
-                // the appearance, and so does anything very dark or very light.
-                if let foreground {
-                    let parts = [foreground.redComponent, foreground.greenComponent, foreground.blueComponent]
-                    let isGrey = (parts.max() ?? 0) - (parts.min() ?? 0) < 0.2
-                    if !(0.12...0.75).contains(luminance(foreground)) {
-                        text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
-                        return
-                    }
-                    if isGrey {
-                        text.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: span)
-                        return
-                    }
-                }
             }
-            if background == nil, blockBackground == nil,
-               foreground == nil || foreground.map({ $0.redComponent < 0.1 && $0.greenComponent < 0.1 && $0.blueComponent < 0.1 }) == true {
+            // On a marker or in a shaded cell a colour stands on what it was chosen for.
+            guard background == nil else { return }
+            guard let foreground else {
                 text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
+                return
+            }
+            let parts = [foreground.redComponent, foreground.greenComponent, foreground.blueComponent]
+            if parts.allSatisfy({ $0 < 0.1 }) {
+                text.addAttribute(.foregroundColor, value: NSColor.labelColor, range: span)
+            } else if dropsPageBackground {
+                // The page was maybe dark and the card is light, or the other way round. Black, white
+                // and greys follow the card, and other colours are moved until they can be read.
+                let isGrey = (parts.max() ?? 0) - (parts.min() ?? 0) < 0.2
+                let color: NSColor
+                if isGrey {
+                    color = (0.12...0.75).contains(luminance(foreground)) ? .secondaryLabelColor : .labelColor
+                } else {
+                    color = legibleColors[foreground] ?? legible(foreground)
+                    legibleColors[foreground] = color
+                }
+                text.addAttribute(.foregroundColor, value: color, range: span)
             }
         }
         return text
+    }
+
+    /// The colour itself where it stands out from a card, and otherwise the nearest one that does:
+    /// darker on a light card and lighter on a dark one.
+    static func legible(_ color: NSColor) -> NSColor {
+        guard let color = color.usingColorSpace(.deviceRGB) else { return color }
+        func adapted(to surface: CGFloat, towards target: NSColor) -> NSColor {
+            for step in 0...9 {
+                let candidate = step == 0 ? color : color.blended(withFraction: CGFloat(step) / 10, of: target) ?? target
+                let bright = luminance(candidate)
+                if (max(bright, surface) + 0.05) / (min(bright, surface) + 0.05) >= 3.5 { return candidate }
+            }
+            return target
+        }
+        let onLight = adapted(to: 1, towards: NSColor(deviceRed: 0, green: 0, blue: 0, alpha: 1))
+        // The lightest a dark card gets, under the pointer.
+        let onDark = adapted(to: 0.032, towards: NSColor(deviceRed: 1, green: 1, blue: 1, alpha: 1))
+        return onLight == onDark ? color : NSColor(name: nil) { $0.isDark ? onDark : onLight }
     }
 
     /// White, black and the greys next to them, as pages use them. A marker pen is colourful.

@@ -78,6 +78,9 @@ final class NotesTabViewModel: ObservableObject {
         }
     }
 
+    /// Set by the window layer: a note was copied, and the panel makes way for pasting it.
+    var onCopied: ((String) -> Void)?
+
     private let client: any NotesClient
     private let service: ClipboardService
     private let settings: KopiSettingsStore
@@ -399,6 +402,7 @@ final class NotesTabViewModel: ObservableObject {
         guard !query.isEmpty else {
             let result = notes.filter { folderIDs.contains($0.folderID) }
             if filteredNotes != result { filteredNotes = result }
+            if appliedSearchText != originalQuery { selection = nil }
             appliedSearchText = originalQuery
             return
         }
@@ -408,6 +412,8 @@ final class NotesTabViewModel: ObservableObject {
                   sourceFilter == originalSource, folderIDs == sourceFolderIDs(), notes == snapshot,
                   state.showsNoteList || state == .empty else { return }
             if filteredNotes != result { filteredNotes = result }
+            // Another search is about its best match, not about the note chosen before it.
+            if appliedSearchText != originalQuery { selection = nil }
             appliedSearchText = originalQuery
         } catch {
             guard !Task.isCancelled, connectionGeneration == generation, searchText == originalQuery else { return }
@@ -519,7 +525,8 @@ final class NotesTabViewModel: ObservableObject {
             } else {
                 _ = try await service.copyPlainTextToPasteboard(note.plainText)
             }
-            showStatus("Note copied with formatting")
+            let message = "Note copied with formatting"
+            if let onCopied { onCopied(message) } else { showStatus(message) }
             return true
         } catch {
             showStatus(userFacingDescription(error))

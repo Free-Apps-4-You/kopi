@@ -57,6 +57,9 @@ public actor HistoryStore {
         databaseConfiguration.busyMode = .timeout(configuration.busyTimeout)
         databaseConfiguration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA synchronous = FULL")
+            // What is deleted is overwritten. SQLite would otherwise only forget where it is, and a
+            // password that was copied by accident could still be read in the file.
+            try db.execute(sql: "PRAGMA secure_delete = ON")
         }
         let pool = try DatabasePool(path: path, configuration: databaseConfiguration)
         try pool.writeWithoutTransaction { db in
@@ -125,6 +128,8 @@ public actor HistoryStore {
             return (report, garbage)
         }
         await removeAssetFiles(result.1)
+        // Brings everything into the main file. What was deleted is still in the log until then.
+        _ = try? await pool.writeWithoutTransaction { db in try db.checkpoint(.truncate) }
         return result.0
     }
 
@@ -136,6 +141,18 @@ public actor HistoryStore {
 
     public func retention() async throws -> HistoryRetention {
         try await pool.read { db in try Self.retentionValue(db) }
+    }
+
+    /// How many cards would be removed for good if this became the retention setting now.
+    public func cardCount(expiredUnder retention: HistoryRetention, now: Date = Date()) async throws -> Int {
+        try await pool.read { db in
+            let unprotected = "SELECT COUNT(*) FROM clip_item WHERE is_pinned = 0 AND is_collection = 0"
+            if retention.isSessionScoped {
+                return try Int.fetchOne(db, sql: "\(unprotected) AND session_id <> ?", arguments: [try Self.currentSessionID(db)?.rawValue ?? ""]) ?? 0
+            }
+            guard let cutoff = retention.expirationCutoff(now: now) else { return 0 }
+            return try Int.fetchOne(db, sql: "\(unprotected) AND last_copied_at < ?", arguments: [cutoff.timeIntervalSinceReferenceDate]) ?? 0
+        }
     }
 
     /// Changes the retention setting and applies it immediately.
@@ -181,7 +198,17 @@ public actor HistoryStore {
             return (report, garbage)
         }
         await removeAssetFiles(result.1)
+        await compact()
         return result.0
+    }
+
+    /// Gives room that is no longer used back to the disk, when it is worth it, and empties the log.
+    func compact() async {
+        _ = try? await pool.writeWithoutTransaction { db in
+            let free = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0, all = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+            if free > 500, free * 4 > all { try db.execute(sql: "VACUUM") }
+            _ = try db.checkpoint(.truncate)
+        }
     }
 
     // MARK: - Capture
@@ -197,10 +224,14 @@ public actor HistoryStore {
     /// a recent copy like any other.
     @discardableResult
     public func insert(_ insertion: ClipboardItemInsertion) async throws -> HistoryInsertionResult {
+        var insertion = insertion
+        // The collection is kept for good, and so are the files in it.
+        if insertion.destination.isCollection, insertion.kind == .files { insertion.fileReferences = await keepingCopies(of: insertion.fileReferences) }
         do {
             if let error = insertion.validationError { throw error }
-            let result = try await pool.write { db in
-                try Self.insertItem(db, insertion)
+            let prepared = insertion
+            let result = try await repairingSearchIndex {
+                try await self.pool.write { db in try Self.insertItem(db, prepared) }
             }
             await settleAssets(of: insertion, stored: result.didCreateItem)
             return result
@@ -208,6 +239,20 @@ public actor HistoryStore {
             await settleAssets(of: insertion, stored: false)
             throw error
         }
+    }
+
+    /// Larger files stay where they are when they are collected: nobody asked for a second copy.
+    private static let largestKeptFile: Int64 = 1_000_000_000
+
+    /// Attaches a copy to every file that has none yet. One that cannot be copied is still
+    /// collected, and works for as long as the original is there.
+    private func keepingCopies(of references: [FileReference]) async -> [FileReference] {
+        var kept = references
+        for (index, file) in references.enumerated() where file.snapshot == nil && (file.byteSize ?? 0) <= Self.largestKeptFile {
+            guard !CaptureProcessor.isPrivateAppStorage(file.url) else { continue }
+            kept[index].snapshot = try? await assetStore.snapshotFile(at: file.url, leased: true).reference
+        }
+        return kept
     }
 
     /// Lets go of a prepared capture that will not be stored, because the clipboard had
@@ -382,20 +427,21 @@ public actor HistoryStore {
             guard row.isPinned != isPinned else { return (row.summary(), AssetGarbageCollection()) }
 
             for snapshot in snapshots {
-                // Pinning again after the file changed replaces the copy kept earlier.
-                try db.execute(
-                    sql: """
-                    DELETE FROM clip_asset_reference WHERE item_id = ? AND role = ? AND asset_id =
-                        (SELECT snapshot_asset_id FROM clip_file WHERE item_id = ? AND position = ?)
-                    """,
-                    arguments: [itemID.rawValue, AssetReferenceRole.fileSnapshot.rawValue, itemID.rawValue, snapshot.position]
-                )
-            }
-            for snapshot in snapshots {
                 try Self.registerAsset(db, snapshot.asset, itemID: itemID, role: .fileSnapshot)
                 try db.execute(
                     sql: "UPDATE clip_file SET snapshot_asset_id = ? WHERE item_id = ? AND position = ?",
                     arguments: [snapshot.asset.id.rawValue, itemID.rawValue, snapshot.position]
+                )
+            }
+            if !snapshots.isEmpty {
+                // Pinning again after a file changed replaces the copy kept earlier, unless another
+                // file of the card has the same content.
+                try db.execute(
+                    sql: """
+                    DELETE FROM clip_asset_reference WHERE item_id = ? AND role = ? AND asset_id NOT IN
+                        (SELECT snapshot_asset_id FROM clip_file WHERE item_id = ? AND snapshot_asset_id IS NOT NULL)
+                    """,
+                    arguments: [itemID.rawValue, AssetReferenceRole.fileSnapshot.rawValue, itemID.rawValue]
                 )
             }
             if isPinned {
@@ -427,7 +473,8 @@ public actor HistoryStore {
     /// the original is gone the kept copy stays as it is.
     private func prepareFileSnapshots(for itemID: ClipboardItemID, at date: Date) async throws -> [SnapshotAttachment] {
         let files = try await pool.read { db -> [PendingSnapshot] in
-            guard try Self.summaryRow(db, id: itemID)?.isPinned == false else { return [] }
+            // A picture is kept as a picture; the file it came from is not needed for that.
+            guard let row = try Self.summaryRow(db, id: itemID), !row.isPinned, row.itemKind == .files else { return [] }
             return try ClipFileRow.fetchAll(
                 db,
                 sql: "SELECT * FROM clip_file WHERE item_id = ? ORDER BY position",
@@ -460,25 +507,25 @@ public actor HistoryStore {
     /// card. A card that is already collected is simply returned.
     @discardableResult
     public func addToCollection(_ itemID: ClipboardItemID, now: Date = Date()) async throws -> HistoryInsertionResult {
-        try await pool.write { db in
-            guard let source = try Self.fetchDetail(db, itemID: itemID) else {
-                throw HistoryStoreError.itemNotFound(itemID)
-            }
-            guard !source.summary.isCollection else { return .collapsed(source.summary) }
-            let insertion = ClipboardItemInsertion(
-                kind: source.summary.kind,
-                label: source.summary.label,
-                text: source.plainText ?? source.summary.primaryURL?.absoluteString,
-                url: source.summary.primaryURL,
-                representations: source.representations,
-                fileReferences: source.fileReferences,
-                sourceApp: source.summary.sourceApp,
-                origin: .external(changeCount: 0),
-                capturedAt: now,
-                destination: .collection
-            )
-            return try Self.insertItem(db, insertion)
-        }
+        guard let source = try await detail(for: itemID) else { throw HistoryStoreError.itemNotFound(itemID) }
+        guard !source.summary.isCollection else { return .collapsed(source.summary) }
+        let insertion = ClipboardItemInsertion(
+            kind: source.summary.kind,
+            label: source.summary.label,
+            text: source.plainText ?? source.summary.primaryURL?.absoluteString,
+            url: source.summary.primaryURL,
+            representations: source.representations,
+            fileReferences: source.fileReferences,
+            sourceApp: source.summary.sourceApp,
+            origin: .external(changeCount: 0),
+            capturedAt: now,
+            destination: .collection,
+            // The copy is found by the same words, without reading the image again.
+            recognizedText: try await recognizedText(for: itemID)
+        )
+        // Held until the copy refers to them as well: the original may be deleted meanwhile.
+        insertion.assets.map(\.relativePath).forEach(assetStore.retain)
+        return try await insert(insertion)
     }
 
     /// Keeps a card on the collection shelf, or takes it off. Collected cards are
@@ -541,6 +588,19 @@ public actor HistoryStore {
         try await pool.read { db in try Self.summaryRow(db, id: itemID)?.summary() }
     }
 
+    /// The first characters of a card's text with its line breaks, which the excerpt leaves out.
+    public func beginning(of itemID: ClipboardItemID, limit: Int) async throws -> String? {
+        try await pool.read { db in
+            // The searchable text begins with the text itself and is never long, so a copy of many
+            // megabytes is not read for this.
+            try String.fetchOne(db, sql: """
+                SELECT substr(CASE WHEN r.byte_count > 4 * ? THEN i.search_text ELSE r.inline_text END, 1, ?)
+                FROM clip_item i JOIN clip_representation r ON r.item_id = i.id AND r.kind = ?
+                WHERE i.id = ? ORDER BY r.position LIMIT 1
+                """, arguments: [limit, limit, ClipboardRepresentationKind.plainText.rawValue, itemID.rawValue])
+        }
+    }
+
     /// Full record, for preview, copy, paste and editing.
     public func detail(for itemID: ClipboardItemID) async throws -> ClipboardItemDetail? {
         try await pool.read { db in try Self.fetchDetail(db, itemID: itemID) }
@@ -548,7 +608,9 @@ public actor HistoryStore {
 
     /// One page of lightweight cards, 60 by default.
     public func page(_ query: HistoryQuery) async throws -> HistoryPageResult {
-        try await pool.read { db in try Self.fetchPage(db, query: query) }
+        try await repairingSearchIndex {
+            try await self.pool.read { db in try Self.fetchPage(db, query: query) }
+        }
     }
 
     /// All source apps in history, independent of the current page and filters.
@@ -746,6 +808,15 @@ extension HistoryStore {
 }
 
 extension HistoryStore {
+    /// Repairs what earlier versions captured, the first time this version sees the history. Looking
+    /// through all file cards again at every launch found nothing more.
+    public func repairImageFileCardsOnce(using processor: CaptureProcessor) async throws -> Int {
+        guard try await pool.read({ db in try Self.metadataValue(db, key: .imageFilesRepaired) }) == nil else { return 0 }
+        let count = try await repairImageFileCards(using: processor)
+        try await pool.write { db in try Self.setMetadataValue(db, key: .imageFilesRepaired, value: "1") }
+        return count
+    }
+
     /// Repairs earlier image-file captures without changing source files, pin state,
     /// labels, collection membership or retention clocks. Only already-owned assets
     /// are read; unowned external originals are never opened during startup.

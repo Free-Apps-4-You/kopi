@@ -161,6 +161,8 @@ extension HistoryStore {
 
     // MARK: - Paging and searching
 
+    private static let rankedMatchLimit = 2_000
+
     static func fetchPage(_ db: Database, query: HistoryQuery) throws -> HistoryPageResult {
         let limit = min(max(query.page.limit, 1), 500)
         let offset = max(query.page.offset, 0)
@@ -205,9 +207,19 @@ extension HistoryStore {
             arguments["folder"] = folderID.rawValue
         }
         if !search.applications.isEmpty {
-            let names = search.applications.indices.map { "instr(lower(name), :named\($0)) > 0 OR lower(bundle_id) = :named\($0)" }
-            conditions.append("i.id IN (SELECT item_id FROM clip_item_source WHERE \(names.joined(separator: " OR ")))")
-            for (index, name) in search.applications.enumerated() { arguments["named\(index)"] = name.lowercased() }
+            let identifiers = try applications(db, named: search.applications)
+            let placeholders = identifiers.indices.map { ":named\($0)" }.joined(separator: ", ")
+            conditions.append("i.id IN (SELECT item_id FROM clip_item_source WHERE bundle_id IN (\(placeholders)))")
+            for (index, identifier) in identifiers.enumerated() { arguments["named\(index)"] = identifier }
+        }
+        if !search.folders.isEmpty {
+            let wanted = search.folders.map(ClipboardSearchText.folded)
+            let folders = try Row.fetchAll(db, sql: "SELECT id, name FROM clip_folder").filter { row in
+                let name = ClipboardSearchText.folded(row["name"])
+                return wanted.contains(where: name.contains)
+            }.map { $0["id"] as String }
+            conditions.append("i.folder_id IN (\(folders.indices.map { ":folder\($0)" }.joined(separator: ", ")))")
+            for (index, folder) in folders.enumerated() { arguments["folder\(index)"] = folder }
         }
         if let isPinned = search.isPinned { conditions.append("i.is_pinned = \(isPinned ? 1 : 0)") }
         if let isCollected = search.isCollected { conditions.append("i.is_collection = \(isCollected ? 1 : 0)") }
@@ -220,33 +232,47 @@ extension HistoryStore {
             arguments["until"] = until.timeIntervalSinceReferenceDate
         }
 
-        let searchText = search.text
-        if !searchText.isEmpty {
-            if let pattern = ClipboardSearchText.fullTextPattern(for: searchText) {
+        if !search.terms.isEmpty {
+            if let pattern = ClipboardSearchText.fullTextPattern(forAll: search.terms) {
                 mode = .fullTextIndex
                 join = " JOIN clip_item_search ON clip_item_search.rowid = i.row_id"
                 conditions.append("clip_item_search MATCH :pattern")
                 arguments["pattern"] = pattern
             } else {
                 mode = .scan
-                conditions.append("instr(i.search_text_folded, :needle) > 0")
-                arguments["needle"] = ClipboardSearchText.scanNeedle(for: searchText)
+            }
+            // The index knows nothing shorter than three characters.
+            for (index, term) in search.terms.filter({ !ClipboardSearchText.usesFullTextIndex($0) }).enumerated() {
+                conditions.append("instr(i.search_text_folded, :needle\(index)) > 0")
+                arguments["needle\(index)"] = ClipboardSearchText.scanNeedle(for: term)
+            }
+        }
+        for (index, term) in search.excluded.enumerated() {
+            if let pattern = ClipboardSearchText.fullTextPattern(for: term) {
+                conditions.append("i.row_id NOT IN (SELECT rowid FROM clip_item_search WHERE clip_item_search MATCH :excluded\(index))")
+                arguments["excluded\(index)"] = pattern
+            } else {
+                conditions.append("instr(i.search_text_folded, :excluded\(index)) = 0")
+                arguments["excluded\(index)"] = ClipboardSearchText.scanNeedle(for: term)
             }
         }
 
         let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
-        let orderClause = Self.orderClause(for: query.sort)
-        arguments["limit"] = limit
-        arguments["offset"] = offset
-
         let totalCount = try Int.fetchOne(
             db,
             sql: "SELECT COUNT(*) FROM clip_item i\(join)\(whereClause)",
             arguments: StatementArguments(arguments)
         ) ?? 0
+        var orderClause = Self.orderClause(for: query.sort)
+        // Cards with the words next to each other, as they were typed, come first. Every text that
+        // was found has to be looked at for that, so not when there are very many.
+        if search.terms.count > 1, totalCount <= rankedMatchLimit {
+            orderClause = "(instr(i.search_text_folded, :passage) = 0), " + orderClause
+            arguments["passage"] = ClipboardSearchText.folded(search.terms.joined(separator: " "))
+        }
         let rows = try ClipItemSummaryRow.fetchAll(
             db,
-            sql: "\(ClipItemSummaryRow.summarySelect)\(join)\(whereClause) ORDER BY \(orderClause) LIMIT :limit OFFSET :offset",
+            sql: "\(ClipItemSummaryRow.summarySelect)\(join)\(whereClause) ORDER BY \(orderClause) LIMIT \(limit) OFFSET \(offset)",
             arguments: StatementArguments(arguments)
         )
         return HistoryPageResult(
@@ -255,6 +281,18 @@ extension HistoryStore {
             page: HistoryPage(offset: offset, limit: limit),
             searchMode: mode
         )
+    }
+
+    /// Bundle identifiers of the applications a search names. Compared here and not by SQLite, which
+    /// only knows upper and lower case, and no accents, of the English alphabet.
+    private static func applications(_ db: Database, named names: [String]) throws -> [String] {
+        let wanted = names.map(ClipboardSearchText.folded)
+        let rows = try Row.fetchAll(db, sql: "SELECT DISTINCT bundle_id, name FROM clip_item_source")
+        return Set(rows.compactMap { row -> String? in
+            let identifier: String = row["bundle_id"]
+            let name = ClipboardSearchText.folded(row["name"] ?? "")
+            return wanted.contains { name.contains($0) || identifier.lowercased() == $0 } ? identifier : nil
+        }).sorted()
     }
 
     static func orderClause(for sort: HistorySort) -> String {
@@ -305,8 +343,8 @@ extension HistoryStore {
             INSERT INTO clip_item(
                 id, kind, label, excerpt, search_text, search_text_folded, fingerprint, primary_url,
                 file_names_json, source_app_bundle_id, source_app_name, source_app_process_id,
-                is_pinned, pinned_at, is_edited, is_collection, session_id, created_at, last_copied_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, ?, ?, ?)
+                is_pinned, pinned_at, is_edited, is_collection, session_id, created_at, last_copied_at, updated_at, recognized_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, ?, ?, ?, ?)
             """,
             arguments: [
                 insertion.id.rawValue,
@@ -325,7 +363,8 @@ extension HistoryStore {
                 sessionID.rawValue,
                 insertion.capturedAt.timeIntervalSinceReferenceDate,
                 insertion.capturedAt.timeIntervalSinceReferenceDate,
-                insertion.capturedAt.timeIntervalSinceReferenceDate
+                insertion.capturedAt.timeIntervalSinceReferenceDate,
+                insertion.recognizedText
             ]
         )
         let rowID = db.lastInsertedRowID
@@ -604,7 +643,8 @@ extension ClipboardItemInsertion {
             text: text,
             url: url,
             label: label,
-            fileNames: fileReferences.map(\.displayName)
+            fileNames: fileReferences.map(\.displayName),
+            recognizedText: recognizedText
         )
     }
 

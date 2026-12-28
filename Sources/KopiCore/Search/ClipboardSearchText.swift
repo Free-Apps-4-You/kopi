@@ -21,13 +21,34 @@ public enum ClipboardSearchText {
         guard !lowered.utf8.allSatisfy({ $0 < 0x80 }) else { return lowered }
         var scalars = String.UnicodeScalarView()
         // Only the general combining accents are dropped. Marks that change the letter
-        // itself, such as Japanese voicing or Indic vowel signs, are kept.
-        for scalar in lowered.decomposedStringWithCanonicalMapping.unicodeScalars
-        where !(0x300...0x36F).contains(scalar.value) {
-            scalars.append(scalar)
+        // itself, such as Japanese voicing or Indic vowel signs, are kept. Letters that are only
+        // printed differently, as in a ligature, become the ordinary ones.
+        for scalar in lowered.decomposedStringWithCompatibilityMapping.unicodeScalars
+        where !(0x300...0x36F).contains(scalar.value) && !invisible.contains(scalar.value) {
+            // The Greek sigma has another form at the end of a word, and capitals have not.
+            scalars.append(scalar.value == 0x3C2 ? "\u{3C3}" : plainPunctuation(scalar))
         }
         return String(scalars).precomposedStringWithCanonicalMapping
     }
+
+    /// Text with the quotes and dashes a keyboard has in place of those a typesetter uses, so
+    /// that `it's` finds “it’s”. Every character keeps its place.
+    public static func withPlainPunctuation(_ text: String) -> String {
+        guard !text.utf8.allSatisfy({ $0 < 0x80 }) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.map(plainPunctuation)))
+    }
+
+    private static func plainPunctuation(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
+        switch scalar.value {
+        case 0x2018...0x201B, 0x2032, 0x02BC: "'"
+        case 0x201C...0x201F, 0x2033, 0xAB, 0xBB: "\""
+        case 0x2010...0x2015, 0x2212: "-"
+        default: scalar
+        }
+    }
+
+    /// Marks web pages and typesetters put into words to say where a line may break.
+    private static let invisible: Set<UInt32> = [0xAD, 0x200B, 0x2060, 0xFEFF]
 
     /// Whether a query is long enough for the trigram index.
     public static func usesFullTextIndex(_ query: String) -> Bool {
@@ -41,6 +62,12 @@ public enum ClipboardSearchText {
         let folded = folded(query)
         guard folded.count >= fullTextIndexMinimumLength else { return nil }
         return "\"" + folded.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    /// The same for several terms that all have to be found.
+    public static func fullTextPattern(forAll terms: [String]) -> String? {
+        let patterns = terms.compactMap(fullTextPattern(for:))
+        return patterns.isEmpty ? nil : patterns.joined(separator: " AND ")
     }
 
     /// Substitute pattern for the bounded scan used by short queries. The scan
@@ -63,6 +90,8 @@ public enum ClipboardSearchText {
         }
         if let url, !url.absoluteString.isEmpty {
             components.append(url.absoluteString)
+            // `M%C3%BCnchen` is found by what it says as well.
+            if let readable = url.absoluteString.removingPercentEncoding, readable != url.absoluteString { components.append(readable) }
         }
         if let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             components.append(label.trimmingCharacters(in: .whitespacesAndNewlines))
