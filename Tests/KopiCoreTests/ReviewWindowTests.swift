@@ -16,6 +16,8 @@ final class OffstagePanel: KopiPanel {
         seemsKey = true
         delegate?.windowDidBecomeKey?(Notification(name: NSWindow.didBecomeKeyNotification, object: self))
     }
+    /// Nothing is drawn. The virtual graphics processor of an Intel Mac at GitHub ends the process for that.
+    override func setFrame(_ frame: NSRect, display: Bool) { super.setFrame(frame, display: false) }
     override func orderFrontRegardless() { seemsVisible = true }
     override func orderFront(_ sender: Any?) { seemsVisible = true }
     override func orderOut(_ sender: Any?) {

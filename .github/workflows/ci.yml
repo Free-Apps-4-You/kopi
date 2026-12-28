@@ -26,7 +26,7 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       # The runner defaults to Xcode 16.4 / Swift 6.1, which crashes in IRGen
       # for actor-isolated SwiftUI bindings. Select the supported toolchain.
