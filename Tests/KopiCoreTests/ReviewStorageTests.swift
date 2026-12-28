@@ -49,31 +49,65 @@ struct ReviewStorageTests {
         #expect(try await store.page(HistoryQuery(text: "after")).totalCount == 1)
     }
 
-    @Test("A damaged search index is built anew, and nothing that was copied is lost over it")
-    func damagedSearchIndex() async throws {
+    /// Overwrites the beginning of one of the tables the search index consists of.
+    private func damageSearchIndex(_ part: String, of store: HistoryStore) async throws {
+        _ = try await store.endSession()
+        let place = try await store.pool.read { db in
+            try (Int.fetchOne(db, sql: "SELECT rootpage FROM sqlite_master WHERE name = ?", arguments: ["clip_item_search_\(part)"]) ?? 0, Int.fetchOne(db, sql: "PRAGMA page_size") ?? 0)
+        }
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: store.path))
+        try file.seek(toOffset: UInt64((place.0 - 1) * place.1))
+        try file.write(contentsOf: Data(repeating: 0xA7, count: place.1))
+        try file.close()
+    }
+
+    private func isSound(_ store: HistoryStore) async throws -> Bool { try await store.pool.read { db in try String.fetchAll(db, sql: "PRAGMA integrity_check") } == ["ok"] }
+
+    static let searchIndexParts = ["data", "content", "docsize", "idx", "config"]
+
+    @Test("A damaged search index is built anew, and nothing that was copied is lost over it", arguments: searchIndexParts)
+    func damagedSearchIndex(part: String) async throws {
         let workspace = try TempWorkspace()
-        var path = ""
+        let path = workspace.root.appendingPathComponent("damaged.sqlite").path
         do {
-            let store = try HistoryStore(path: workspace.root.appendingPathComponent("damaged.sqlite").path, assetStore: workspace.assetStore)
-            path = store.path
+            let store = try HistoryStore(path: path, assetStore: workspace.assetStore)
             for index in 0..<200 { try await store.insert(textInsertion("card \(index) of the history, with some words")) }
             try await store.insert(textInsertion("before the damage"))
-            _ = try await store.endSession()
-            let place = try await store.pool.read { db in
-                try (Int.fetchOne(db, sql: "SELECT rootpage FROM sqlite_master WHERE name = 'clip_item_search_data'") ?? 0, Int.fetchOne(db, sql: "PRAGMA page_size") ?? 0)
-            }
-            let file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-            try file.seek(toOffset: UInt64((place.0 - 1) * place.1))
-            try file.write(contentsOf: Data(repeating: 0xA7, count: place.1))
-            try file.close()
+            try await damageSearchIndex(part, of: store)
         }
         let damaged = try HistoryStore(path: path, assetStore: workspace.assetStore)
         #expect(try await damaged.count() == 201)
         try await damaged.insert(textInsertion("after the damage"))
         #expect(try await damaged.page(HistoryQuery(text: "the damage")).totalCount == 2)
+        #expect(try await damaged.count() == 202)
+        #expect(try await isSound(damaged))
+        // A backup copies every page of the file, so none of the damage may be left.
+        let backup = workspace.root.appendingPathComponent("a.kopibackup")
+        #expect(try await damaged.writeBackup(to: backup).cards == 202)
     }
 
-    @Test("An update keeps the cards of a history whose search index is damaged", arguments: ["data", "content", "docsize"])
+    @Test("A session ends the history of the last one also when the search index is damaged", arguments: ["data", "config"])
+    func damagedSearchIndexAtStart(part: String) async throws {
+        let workspace = try TempWorkspace()
+        let path = workspace.root.appendingPathComponent("damaged.sqlite").path
+        do {
+            let store = try HistoryStore(path: path, assetStore: workspace.assetStore)
+            _ = try await store.beginSession()
+            for index in 0..<200 { try await store.insert(textInsertion("card \(index) of the history, with some words")) }
+            let kept = try await store.insert(textInsertion("kept")).itemID
+            _ = try await store.setPinned(true, for: kept)
+            try await damageSearchIndex(part, of: store)
+            let queue = try DatabaseQueue(path: path)
+            try await queue.write { db in try db.execute(sql: "INSERT OR REPLACE INTO kopi_metadata(key, value) VALUES ('retention', 'currentSession')") }
+        }
+        let store = try HistoryStore(path: path, assetStore: workspace.assetStore)
+        #expect(try await store.beginSession().cleanup.removedItemCount == 200)
+        #expect(try await store.count() == 1)
+        #expect(try await store.page(HistoryQuery(text: "kept")).totalCount == 1)
+        #expect(try await isSound(store))
+    }
+
+    @Test("An update keeps the cards of a history whose search index is damaged", arguments: searchIndexParts)
     func damagedSearchIndexAtUpdate(part: String) async throws {
         let workspace = try TempWorkspace()
         let path = workspace.root.appendingPathComponent("damaged.sqlite").path
@@ -87,17 +121,8 @@ struct ReviewStorageTests {
                 try db.execute(sql: "UPDATE clip_item SET search_text_folded = search_text")
                 try db.execute(sql: "DROP INDEX clip_representation_asset; DROP INDEX clip_file_snapshot; DELETE FROM grdb_migrations WHERE identifier = 'v5'")
             }
-            _ = try await store.endSession()
-            let place = try await store.pool.read { db in
-                try (Int.fetchOne(db, sql: "SELECT rootpage FROM sqlite_master WHERE name = ?", arguments: ["clip_item_search_\(part)"]) ?? 0, Int.fetchOne(db, sql: "PRAGMA page_size") ?? 0)
-            }
-            let file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-            try file.seek(toOffset: UInt64((place.0 - 1) * place.1))
-            try file.write(contentsOf: Data(repeating: 0xA7, count: place.1))
-            try file.close()
+            try await damageSearchIndex(part, of: store)
         }
-        // Without the repair the update fails, and the history was put aside for that.
-        #expect(throws: DatabaseError.self) { try HistoryStore(path: path, assetStore: workspace.assetStore) }
         let opened = try HistoryStore.openRecovering(path: path, assetStore: workspace.assetStore)
         #expect(opened.damagedFile == nil && !opened.store.hasDamagedHistoryAside)
         #expect(try await opened.store.count() == 201)
@@ -105,6 +130,7 @@ struct ReviewStorageTests {
         #expect(try await opened.store.page(HistoryQuery(text: "\"history\"")).totalCount == 200)
         try await opened.store.insert(textInsertion("after the damage"))
         #expect(try await opened.store.page(HistoryQuery(text: "the damage")).totalCount == 2)
+        #expect(try await isSound(opened.store))
         #expect(try HistoryStore.openRecovering(path: path, assetStore: workspace.assetStore).damagedFile == nil)
     }
 

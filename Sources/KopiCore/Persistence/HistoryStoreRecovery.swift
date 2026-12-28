@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import SQLiteShim
 
 extension HistoryStore {
     private static let damagedMarker = "damaged"
@@ -40,36 +41,45 @@ extension HistoryStore {
         do {
             return try await work()
         } catch let error as DatabaseError where error.resultCode == .SQLITE_CORRUPT {
-            // Another task may have repaired it while this one was failing; that does no harm.
-            guard (try? await rebuildSearchIndex()) != nil else { throw error }
+            // Another task may have repaired it while this one was failing. Then it only has to be tried again.
+            if !hasRebuiltSearchIndex {
+                hasRebuiltSearchIndex = true
+                guard (try? await rebuildSearchIndex()) != nil else { throw error }
+            }
             return try await work()
         }
     }
 
-    /// Fills a new search index from the cards. A damaged one often cannot even be deleted, because
-    /// that means reading it, and is put out of the way under another name then.
+    /// Changes the history, with the search index repaired on the way if that is damaged.
+    func write<Value: Sendable>(_ change: @escaping @Sendable (Database) throws -> Value) async throws -> Value {
+        try await repairingSearchIndex { try await self.pool.write(change) }
+    }
+
+    /// Fills a new search index from the cards.
     func rebuildSearchIndex() async throws {
-        do {
-            try await pool.write { db in try Self.replaceSearchIndex(db, isReadable: true) }
-        } catch {
-            try await pool.write { db in try Self.replaceSearchIndex(db, isReadable: false) }
-        }
+        try await pool.write { db in try Self.replaceSearchIndex(db) }
+        // The pages of the damaged one belong to nothing any more, and go with this.
+        try? await pool.vacuum()
     }
 
     /// The same for a file that no store could be opened with.
     private static func rebuildSearchIndex(at path: String) throws {
         let database = try DatabaseQueue(path: path)
-        do {
-            try database.write { db in try replaceSearchIndex(db, isReadable: true) }
-        } catch {
-            try database.write { db in try replaceSearchIndex(db, isReadable: false) }
-        }
+        try database.write { db in try replaceSearchIndex(db) }
+        try? database.vacuum()
         try database.close()
     }
 
-    private static func replaceSearchIndex(_ db: Database, isReadable: Bool) throws {
-        try db.execute(sql: isReadable ? "DROP TABLE clip_item_search"
-                       : "ALTER TABLE clip_item_search RENAME TO clip_item_search_damaged_\(Int(Date().timeIntervalSince1970))")
+    /// Deleting or renaming a damaged index means reading it, which SQLite refuses for some kinds of
+    /// damage, and before macOS 26 for most. So it is taken out of the list of tables instead, where
+    /// nobody has to look at it.
+    private static func replaceSearchIndex(_ db: Database) throws {
+        let connection = db.sqliteConnection, protection = kopi_sqlite3_schema_protection(connection, -1)
+        _ = kopi_sqlite3_schema_protection(connection, 0)
+        defer { if protection == 1 { _ = kopi_sqlite3_schema_protection(connection, 1) } }
+        try db.execute(sql: "PRAGMA writable_schema = ON")
+        try db.execute(sql: "DELETE FROM sqlite_master WHERE name = 'clip_item_search' OR name GLOB 'clip_item_search_*'")
+        try db.execute(sql: "PRAGMA writable_schema = RESET")
         try db.execute(sql: "CREATE VIRTUAL TABLE clip_item_search USING fts5(search_text, tokenize='trigram')")
         try db.execute(sql: "INSERT INTO clip_item_search(rowid, search_text) SELECT row_id, search_text_folded FROM clip_item")
     }

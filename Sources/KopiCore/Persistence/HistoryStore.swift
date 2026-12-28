@@ -37,6 +37,8 @@ public actor HistoryStore {
     public nonisolated let assetStore: AssetStore
 
     let pool: DatabasePool
+    /// Once is enough: damage that comes back is somewhere else.
+    var hasRebuiltSearchIndex = false
 
     public init(
         path: String,
@@ -85,7 +87,7 @@ public actor HistoryStore {
     @discardableResult
     public func beginSession(now: Date = Date()) async throws -> SessionStartReport {
         let sessionID = SessionID()
-        let result = try await pool.write { db -> (SessionStartReport, AssetGarbageCollection) in
+        let result = try await write { db -> (SessionStartReport, AssetGarbageCollection) in
             let previousSession = try Self.metadataValue(db, key: .sessionID)
             let previousWasClean = try Self.metadataValue(db, key: .cleanShutdown) == "1"
             let interrupted = previousSession != nil && !previousWasClean
@@ -113,7 +115,7 @@ public actor HistoryStore {
     /// way the shutdown is recorded so the next start is not treated as a crash.
     @discardableResult
     public func endSession(now: Date = Date()) async throws -> HistoryCleanupReport {
-        let result = try await pool.write { db in
+        let result = try await write { db in
             let retention = try Self.retentionValue(db)
             let report: HistoryCleanupReport
             var garbage = AssetGarbageCollection()
@@ -158,7 +160,7 @@ public actor HistoryStore {
     /// Changes the retention setting and applies it immediately.
     @discardableResult
     public func setRetention(_ retention: HistoryRetention, now: Date = Date()) async throws -> HistoryCleanupReport {
-        let result = try await pool.write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
+        let result = try await write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
             try Self.setMetadataValue(db, key: .retention, value: retention.rawValue)
             return try Self.cleanup(db, trigger: .retentionChange, retention: retention, now: now, sessionID: try Self.currentSessionID(db))
         }
@@ -169,7 +171,7 @@ public actor HistoryStore {
     /// Expires unpinned items. Call at startup, after retention changes and periodically.
     @discardableResult
     public func runCleanup(trigger: HistoryCleanupTrigger = .periodic, now: Date = Date()) async throws -> HistoryCleanupReport {
-        let result = try await pool.write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
+        let result = try await write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
             let retention = try Self.retentionValue(db)
             return try Self.cleanup(db, trigger: trigger, retention: retention, now: now, sessionID: try Self.currentSessionID(db))
         }
@@ -181,7 +183,7 @@ public actor HistoryStore {
     /// are always kept.
     @discardableResult
     public func clearHistory(now: Date = Date()) async throws -> HistoryCleanupReport {
-        let result = try await pool.write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
+        let result = try await write { db -> (HistoryCleanupReport, AssetGarbageCollection) in
             let retention = try Self.retentionValue(db)
             let expired = try Self.itemIDs(db, where: "is_pinned = 0 AND is_collection = 0")
             // Whoever clears the history does not expect to find it in Recently Deleted.
@@ -230,9 +232,7 @@ public actor HistoryStore {
         do {
             if let error = insertion.validationError { throw error }
             let prepared = insertion
-            let result = try await repairingSearchIndex {
-                try await self.pool.write { db in try Self.insertItem(db, prepared) }
-            }
+            let result = try await write { db in try Self.insertItem(db, prepared) }
             await settleAssets(of: insertion, stored: result.didCreateItem)
             return result
         } catch {
@@ -281,7 +281,7 @@ public actor HistoryStore {
     @discardableResult
     public func edit(_ edit: ClipboardItemEdit, for itemID: ClipboardItemID) async throws -> ClipboardItemSummary {
         guard !edit.isEmpty else { throw HistoryStoreError.emptyEdit }
-        let result = try await pool.write { db -> (ClipboardItemSummary, AssetGarbageCollection) in
+        let result = try await write { db -> (ClipboardItemSummary, AssetGarbageCollection) in
             guard let row = try Self.summaryRow(db, id: itemID) else {
                 throw HistoryStoreError.itemNotFound(itemID)
             }
@@ -420,7 +420,7 @@ public actor HistoryStore {
         snapshots: [SnapshotAttachment],
         now: Date
     ) async throws -> ClipboardItemSummary {
-        let result = try await pool.write { db -> (ClipboardItemSummary, AssetGarbageCollection) in
+        let result = try await write { db -> (ClipboardItemSummary, AssetGarbageCollection) in
             guard let row = try Self.summaryRow(db, id: itemID) else {
                 throw HistoryStoreError.itemNotFound(itemID)
             }
@@ -537,7 +537,7 @@ public actor HistoryStore {
         for itemID: ClipboardItemID,
         now: Date = Date()
     ) async throws -> ClipboardItemSummary {
-        try await pool.write { db in
+        try await write { db in
             guard let row = try Self.summaryRow(db, id: itemID) else {
                 throw HistoryStoreError.itemNotFound(itemID)
             }
@@ -573,7 +573,7 @@ public actor HistoryStore {
 
     @discardableResult
     public func delete(_ itemIDs: [ClipboardItemID]) async throws -> HistoryDeletionReport {
-        let result = try await pool.write { db -> (HistoryDeletionReport, AssetGarbageCollection) in
+        let result = try await write { db -> (HistoryDeletionReport, AssetGarbageCollection) in
             let garbage = try Self.deleteItems(db, itemIDs: itemIDs)
             let report = HistoryDeletionReport(removedItemIDs: itemIDs, removedAssetIDs: garbage.assetIDs)
             return (report, garbage)
@@ -696,7 +696,7 @@ public actor HistoryStore {
     /// Records the clipboard generation produced by Kopi itself, so the capture
     /// loop can ignore it without suppressing the next external copy.
     public func recordOwnCopy(_ state: OwnCopyState) async throws {
-        try await pool.write { db in
+        try await write { db in
             try Self.setMetadataValue(db, key: .ownCopyItemID, value: state.itemID.rawValue)
             try Self.setMetadataValue(db, key: .ownCopyChangeCount, value: String(state.changeCount))
         }
@@ -713,7 +713,7 @@ public actor HistoryStore {
     }
 
     public func clearOwnCopy() async throws {
-        try await pool.write { db in try Self.clearOwnCopy(db) }
+        try await write { db in try Self.clearOwnCopy(db) }
     }
 
     // MARK: - Diagnostics
@@ -739,7 +739,7 @@ public actor HistoryStore {
     public func sweepAssetDirectory(minimumAge: TimeInterval = 0) async throws -> Int {
         let assetStore = self.assetStore
         // Under the writer, so no card can start referring to a file being swept.
-        let detached = try await pool.write { db in
+        let detached = try await write { db in
             let known = try String.fetchAll(db, sql: "SELECT relative_path FROM clip_asset")
             return assetStore.detachEntries(notIn: Set(known), minimumAge: minimumAge)
         }
@@ -759,7 +759,7 @@ public actor HistoryStore {
     func removeOrphanedFiles(_ relativePaths: [String], assetIDs: [AssetID] = []) async {
         guard !relativePaths.isEmpty else { return }
         let assetStore = self.assetStore
-        let detached = try? await pool.write { db in
+        let detached = try? await write { db in
             try Set(relativePaths).filter { path in
                 try Bool.fetchOne(
                     db,
@@ -813,7 +813,7 @@ extension HistoryStore {
     public func repairImageFileCardsOnce(using processor: CaptureProcessor) async throws -> Int {
         guard try await pool.read({ db in try Self.metadataValue(db, key: .imageFilesRepaired) }) == nil else { return 0 }
         let count = try await repairImageFileCards(using: processor)
-        try await pool.write { db in try Self.setMetadataValue(db, key: .imageFilesRepaired, value: "1") }
+        try await write { db in try Self.setMetadataValue(db, key: .imageFilesRepaired, value: "1") }
         return count
     }
 
@@ -858,7 +858,7 @@ extension HistoryStore {
             }
             image.label = original.summary.label
             let prepared = image
-            let changed = try await pool.write { db -> (Bool, AssetGarbageCollection) in
+            let changed = try await write { db -> (Bool, AssetGarbageCollection) in
                 var garbage = AssetGarbageCollection()
                 guard let current = try Self.summaryRow(db, id: id), current.itemKind == .files,
                       current.summary().fingerprint == original.summary.fingerprint else { return (false, garbage) }
@@ -890,7 +890,7 @@ extension HistoryStore {
             if changed.0 { repaired += 1 }
         }
         guard repaired > 0 else { return 0 }
-        let garbage = try await pool.write { db in try Self.collectUnreferencedAssets(db) }
+        let garbage = try await write { db in try Self.collectUnreferencedAssets(db) }
         await removeAssetFiles(garbage)
         return repaired
     }

@@ -109,7 +109,7 @@ extension HistoryStore {
         let missing = try await pool.read { db in try entries.filter { try !$0.exists(in: db) } }
         var report = HistoryBackupReport(alreadyThere: entries.count - missing.count)
         let folders = try await backup.read { db in try StoredRow.folders(db) }
-        try await pool.write { db in for folder in folders { _ = try folder.addingFolder(to: db) } }
+        try await write { db in for folder in folders { _ = try folder.addingFolder(to: db) } }
         for start in stride(from: 0, to: missing.count, by: 50) {
             let cards = try await backup.read { db in try missing[start..<min(start + 50, missing.count)].map { try BackupCard(db, id: $0.id) } }
             var ready: [(card: BackupCard, date: Date)] = [], leased: [String] = []
@@ -132,7 +132,7 @@ extension HistoryStore {
             }
             defer { leased.forEach(assetStore.release) }
             let added = ready
-            try await pool.write { db in
+            try await write { db in
                 let cutoff = try Self.retentionValue(db).expirationCutoff(now: now)?.addingTimeInterval(24 * 60 * 60)
                 let session = try Self.currentSessionID(db)
                 for (card, date) in added {
@@ -145,7 +145,7 @@ extension HistoryStore {
             try Task.checkCancellation()
         }
         // Files of cards that turned out to be in the trash, for instance.
-        let garbage = try await pool.write { db in try Self.collectUnreferencedAssets(db) }
+        let garbage = try await write { db in try Self.collectUnreferencedAssets(db) }
         await removeAssetFiles(garbage)
         return report
     }

@@ -23,7 +23,7 @@ extension HistoryStore {
     /// of the answer.
     @discardableResult
     public func moveToTrash(_ itemIDs: [ClipboardItemID], now: Date = Date()) async throws -> [DeletedClipboardItem] {
-        let result = try await pool.write { db -> ([DeletedClipboardItem], AssetGarbageCollection) in
+        let result = try await write { db -> ([DeletedClipboardItem], AssetGarbageCollection) in
             var deleted: [DeletedClipboardItem] = []
             for itemID in itemIDs {
                 guard let summary = try Self.summaryRow(db, id: itemID)?.summary() else { continue }
@@ -57,7 +57,7 @@ extension HistoryStore {
     /// card back does not expect the next round of upkeep to remove it for good.
     @discardableResult
     public func restoreFromTrash(_ itemIDs: [ClipboardItemID], now: Date = Date()) async throws -> [ClipboardItemID] {
-        try await pool.write { db in
+        try await write { db in
             let cutoff = try Self.retentionValue(db).expirationCutoff(now: now)?.addingTimeInterval(24 * 60 * 60)
             let session = try Self.currentSessionID(db)
             var restored: [ClipboardItemID] = []
@@ -114,7 +114,7 @@ extension HistoryStore {
 
     /// Removes deleted cards for good, along with the files only they still used.
     public func removeFromTrash(_ itemIDs: [ClipboardItemID]) async throws {
-        let garbage = try await pool.write { db -> AssetGarbageCollection in
+        let garbage = try await write { db -> AssetGarbageCollection in
             for itemID in itemIDs {
                 try db.execute(sql: "DELETE FROM clip_trash WHERE item_id = ?", arguments: [itemID.rawValue])
             }
@@ -125,7 +125,7 @@ extension HistoryStore {
 
     /// Removes cards for good that were deleted before `cutoff`, or all of them.
     public func emptyTrash(deletedBefore cutoff: Date? = nil) async throws {
-        let garbage = try await pool.write { db -> AssetGarbageCollection in
+        let garbage = try await write { db -> AssetGarbageCollection in
             try Self.emptyTrash(db, deletedBefore: cutoff)
             return try Self.collectUnreferencedAssets(db)
         }

@@ -34,9 +34,16 @@ let package = Package(
             ]
         ),
         .target(
+            name: "SQLiteShim",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
+        ),
+        .target(
             name: "KopiCore",
             dependencies: [
                 "NotesScripting",
+                "SQLiteShim",
                 .product(name: "GRDB", package: "GRDB.swift")
             ]
         ),

@@ -36,7 +36,7 @@ extension HistoryStore {
     /// everything older would have been given up for nothing.
     @discardableResult
     public func enforceStorageLimit(_ byteCount: Int) async throws -> [ClipboardItemID] {
-        let result = try await pool.write { db -> ([ClipboardItemID], AssetGarbageCollection) in
+        let result = try await write { db -> ([ClipboardItemID], AssetGarbageCollection) in
             var garbage = AssetGarbageCollection()
             var removed: [ClipboardItemID] = []
             // Cards may share a file, so what a removal frees is only known afterwards.

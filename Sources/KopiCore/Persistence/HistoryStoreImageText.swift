@@ -29,7 +29,7 @@ extension HistoryStore {
     /// Remembers what was read in an image and makes the card findable by it. An empty text
     /// says that there is nothing to read, so the image is not looked at again.
     public func setRecognizedText(_ text: String, for itemID: ClipboardItemID) async throws {
-        try await pool.write { db in
+        try await write { db in
             guard let row = try Self.summaryRow(db, id: itemID), row.itemKind == .image else { return }
             let kept = String(text.prefix(ClipboardSearchText.indexedCharacterLimit))
             let searchText = ClipboardSearchText.searchText(text: nil, url: nil, label: row.label, fileNames: row.fileNames, recognizedText: kept)
@@ -44,7 +44,7 @@ extension HistoryStore {
 
     /// Forgets everything read in images, for somebody who does not want them searched.
     public func removeRecognizedText() async throws {
-        try await pool.write { db in
+        try await write { db in
             let rows = try ClipItemSummaryRow.fetchAll(db, sql: ClipItemSummaryRow.summarySelect + " WHERE i.kind = 'image' AND i.recognized_text IS NOT NULL")
             for row in rows {
                 let searchText = ClipboardSearchText.searchText(text: nil, url: nil, label: row.label, fileNames: row.fileNames)
@@ -63,7 +63,7 @@ extension HistoryStore {
     }
 
     func setImageBeingRead(_ itemID: ClipboardItemID?) async throws {
-        try await pool.write { db in
+        try await write { db in
             if let itemID { try Self.setMetadataValue(db, key: .imageBeingRead, value: itemID.rawValue) }
             else { try Self.removeMetadataValue(db, key: .imageBeingRead) }
         }

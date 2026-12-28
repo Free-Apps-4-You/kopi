@@ -19,7 +19,7 @@ extension HistoryStore {
         stored.name = folder.normalizedName
         guard !stored.name.isEmpty else { throw HistoryStoreError.emptyFolderName }
         let saved = stored
-        try await pool.write { db in
+        try await write { db in
             let twin = try String.fetchAll(db, sql: "SELECT name FROM clip_folder WHERE id != ?", arguments: [saved.id.rawValue])
             guard !twin.contains(where: { $0.localizedCaseInsensitiveCompare(saved.name) == .orderedSame }) else {
                 throw HistoryStoreError.folderExists(saved.name)
@@ -38,14 +38,14 @@ extension HistoryStore {
 
     /// Removes a folder. Its cards stay on the shelf.
     public func deleteFolder(_ folderID: ClipFolderID) async throws {
-        try await pool.write { db in
+        try await write { db in
             try db.execute(sql: "DELETE FROM clip_folder WHERE id = ?", arguments: [folderID.rawValue])
         }
     }
 
     /// Puts collected cards into a folder, or takes them out of theirs.
     public func setFolder(_ folderID: ClipFolderID?, for itemIDs: [ClipboardItemID]) async throws {
-        try await pool.write { db in
+        try await write { db in
             for itemID in itemIDs {
                 try db.execute(sql: "UPDATE clip_item SET folder_id = ? WHERE id = ? AND is_collection = 1",
                                arguments: [folderID?.rawValue, itemID.rawValue])
