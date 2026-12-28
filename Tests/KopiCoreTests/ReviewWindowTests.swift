@@ -42,9 +42,9 @@ final class OffstagePanel: KopiPanel {
     var panel: PanelViewModel { fixture.panel }
     var copied: String? { fixture.capture.pasteboard.items.first?.string(for: "public.utf8-plain-text") }
 
-    init(_ settings: (inout KopiSettings) -> Void = { _ in }) async throws {
+    init(notes: FakeNotesRunner = .sample(), _ settings: (inout KopiSettings) -> Void = { _ in }) async throws {
         _ = NSApplication.shared
-        fixture = try await AppFixture()
+        fixture = try await AppFixture(runner: notes)
         fixture.settings.update(settings)
         controller = PanelController(model: fixture.panel, service: fixture.capture.service, settings: fixture.settings)
         wheel = RadialController(store: fixture.capture.workspace.store, service: fixture.capture.service, previews: fixture.panel.previews, panel: controller)

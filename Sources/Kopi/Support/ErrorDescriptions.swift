@@ -23,6 +23,7 @@ func userFacingDescription(_ error: any Error) -> String {
         case .clipboardChanged: return "The clipboard changed while Kopi was reading it. Try again."
         case .confidentialContent: return "That copy is marked as confidential, so Kopi does not save it. You can change this in Settings → Privacy."
         case .originalMissing: return "The original file was moved or deleted. Pin file cards to keep a copy."
+        case .superseded: return "Something else was copied in the meantime, and stays on the clipboard."
         }
     case let error as TextTransformError:
         switch error {

@@ -354,6 +354,38 @@ struct ReviewCaptureTests {
         #expect(await reader.value == ["Some", "Some text"])
     }
 
+    @Test("A copy that takes long does not replace what was copied after it was asked for")
+    func supersededCopies() async throws {
+        let harness = try await CaptureHarness()
+        let service = harness.service, board = harness.pasteboard
+        func text() -> String? { board.items.first?.string(for: "public.utf8-plain-text") }
+        // Copied in another application meanwhile.
+        let slow = await service.copyRequest()
+        board.copyText("from Safari")
+        await #expect(throws: ClipboardServiceError.superseded) { try await service.copyPlainTextToPasteboard("slow", asked: slow) }
+        #expect(text() == "from Safari")
+        // And in Kopi itself, where the later of two counts whichever is ready first.
+        for isFirstReadyFirst in [true, false] {
+            let first = await service.copyRequest(), second = await service.copyRequest()
+            if isFirstReadyFirst { try await service.copyPlainTextToPasteboard("first", asked: first) }
+            try await service.copyPlainTextToPasteboard("second", asked: second)
+            if !isFirstReadyFirst {
+                await #expect(throws: ClipboardServiceError.superseded) { try await service.copyPlainTextToPasteboard("first", asked: first) }
+            }
+            #expect(text() == "second")
+        }
+        // A password that leaves the clipboard by itself in the meantime is no copy.
+        try await service.copyConfidentialToPasteboard("hunter2")
+        let last = await service.copyRequest()
+        await service.clearConfidentialCopy()
+        try await service.copyPlainTextToPasteboard("last", asked: last)
+        #expect(text() == "last")
+        // One that has nothing to wait for is always the latest.
+        board.copyText("anything")
+        try await service.copyPlainTextToPasteboard("now")
+        #expect(text() == "now")
+    }
+
     @Test("Text copied in Kopi is credited to Kopi, whichever app is in front by the time it is noticed", arguments: [false, true])
     func ownText(excludesAnApp: Bool) async throws {
         let harness = try await CaptureHarness(excludedApplications: ExcludedApplications(bundleIdentifiers: excludesAnApp ? ["com.example.vault"] : []))

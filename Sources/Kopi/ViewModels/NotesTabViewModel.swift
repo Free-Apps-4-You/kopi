@@ -78,8 +78,10 @@ final class NotesTabViewModel: ObservableObject {
         }
     }
 
-    /// Set by the window layer: a note was copied, and the panel makes way for pasting it.
-    var onCopied: ((String) -> Void)?
+    /// Set by the window layer: a note was copied, and the panel makes way for pasting it. Told when the
+    /// panel was opened that this was asked for in, which ``opening`` answers at that moment.
+    var onCopied: ((_ message: String, _ opening: Int) -> Void)?
+    var opening: () -> Int = { 0 }
 
     private let client: any NotesClient
     private let service: ClipboardService
@@ -494,6 +496,8 @@ final class NotesTabViewModel: ObservableObject {
 
     @discardableResult
     func copyText(of metadata: NotesNoteMetadata) async -> Bool {
+        // Apple Notes can take a while to hand over a note.
+        let opening = opening(), asked = await service.copyRequest()
         selection = metadata.id
         guard !current(metadata).isProtected else {
             showStatus(Self.lockedMessage)
@@ -521,12 +525,12 @@ final class NotesTabViewModel: ObservableObject {
         }
         do {
             if let document, !document.isEmpty {
-                _ = try await service.copyRichTextToPasteboard(document)
+                _ = try await service.copyRichTextToPasteboard(document, asked: asked)
             } else {
-                _ = try await service.copyPlainTextToPasteboard(note.plainText)
+                _ = try await service.copyPlainTextToPasteboard(note.plainText, asked: asked)
             }
             let message = "Note copied with formatting"
-            if let onCopied { onCopied(message) } else { showStatus(message) }
+            if let onCopied { onCopied(message, opening) } else { showStatus(message) }
             return true
         } catch {
             showStatus(userFacingDescription(error))

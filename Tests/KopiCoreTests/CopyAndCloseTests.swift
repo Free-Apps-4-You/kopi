@@ -179,6 +179,61 @@ struct AroundACopyFeatureUITests {
         }
     }
 
+    @Test("A note that takes its time does not replace what was copied after it, and leaves a panel alone that was opened again", arguments: [false, true])
+    func slowNote(somethingElseIsCopied: Bool) async throws {
+        let runner = FakeNotesRunner.sample()
+        let rig = try await WindowRig(notes: runner), notes = rig.fixture.notes
+        let card = try await rig.store.insert(textInsertion("card")).itemID
+        await notes.connect()
+        rig.panel.setSection(.notes)
+        let note = try #require(notes.pasteTarget)
+        await runner.holdContentReads()
+        try await listening { said in
+            try await rig.open()
+            let copying = Task { await notes.copyText(of: note) }
+            // Nothing seems to happen, so Kopi is closed and opened again.
+            try await Task.sleep(for: .milliseconds(40))
+            rig.panel.setSection(.all)
+            try await rig.close()
+            try await rig.open()
+            if somethingElseIsCopied {
+                rig.controller.choose(card)
+                try await rig.wait { !said.messages.isEmpty }
+                #expect(rig.copied == "card")
+                try await rig.open()
+            }
+            await runner.releaseContentReads()
+            #expect(await copying.value == !somethingElseIsCopied)
+            try await Task.sleep(for: .milliseconds(60))
+            #expect((rig.copied == "card") == somethingElseIsCopied && rig.controller.isVisible && rig.isKey)
+            #expect(said.messages.filter { $0.hasPrefix("Copied") }.count == (somethingElseIsCopied ? 1 : 0))
+            #expect(somethingElseIsCopied ? notes.statusMessage?.hasPrefix("Something else") == true : rig.panel.statusMessage?.text == "Note copied with formatting")
+            try await rig.close()
+        }
+    }
+
+    @Test("What was filled into a snippet stays when the same one is chosen again outside of the panel")
+    func keptSnippet() async throws {
+        let rig = try await WindowRig()
+        let snippet = try await rig.store.insert(textInsertion("Hi {{name}}, see you in {{city}} on {{date}}", destination: .collection)).itemID
+        let other = try await rig.store.insert(textInsertion("Dear {{name}}", destination: .collection)).itemID
+        try await rig.open()
+        rig.controller.choose(snippet)
+        try await rig.wait { rig.panel.templateDraft != nil }
+        rig.panel.templateDraft?.values["name"] = "Ada Lovelace"
+        // The city is looked up in another application.
+        rig.controller.dismiss(restoreFocus: false, reason: "clicked in another application")
+        try await rig.wait { !rig.controller.isClosing }
+        await rig.controller.use(snippet)
+        try await rig.wait { !rig.controller.isOpening }
+        #expect(rig.controller.isVisible && rig.panel.templateDraft?.values["name"] == "Ada Lovelace" && rig.panel.templateDraft?.values["city"] == "")
+        // Another one begins empty, also where its blanks have the same names.
+        await rig.controller.use(other)
+        #expect(rig.panel.templateDraft?.itemID == other && rig.panel.templateDraft?.values["name"] == "")
+        rig.panel.closeSheet()
+        try await rig.close()
+    }
+
     @Test("When something is missing, the panel stays to say so", arguments: [false, true])
     func incomplete(pastesDirectly: Bool) async throws {
         let rig = try await WindowRig { $0.pastesDirectly = pastesDirectly }
@@ -290,10 +345,22 @@ struct AroundACopyFeatureUITests {
                 rig.controller.panel?.sendEvent(ending)
                 #expect(!rig.isKey && rig.controller.isClosing && rig.controller.panel?.isVisible == true)
             }
-            // Held for longer than that, the keyboard goes with the panel.
+            if ending == nil {
+                // Held for longer than the panel needs to go, it can be seen no more, and waits for the end of the key.
+                try await Task.sleep(for: .milliseconds(350))
+                #expect(rig.isKey && rig.controller.isClosing && rig.controller.panel?.alphaValue == 0 && !rig.controller.isVisible)
+                rig.controller.panel?.sendEvent(rig.key(code, type: .keyUp))
+            }
             try await rig.wait { !rig.controller.isClosing }
-            #expect(!rig.isKey && rig.controller.panel?.isVisible == false)
+            #expect(!rig.isKey && rig.controller.panel?.isVisible == false && rig.controller.panel?.alphaValue == 1)
         }
+        guard code == 36 else { return }
+        // One that never seems to end, for instance because another program took the end of it, does not keep the panel.
+        try await rig.open()
+        #expect(rig.controller.handleKeyDown(rig.key(code)))
+        try await rig.wait { rig.controller.isClosing }
+        try await rig.wait { !rig.controller.isClosing }
+        #expect(!rig.isKey && !rig.controller.isClosing && rig.controller.panel?.isVisible == false)
         // A key that does not close it changes nothing when it is let go.
         try await rig.open()
         #expect(rig.controller.handleKeyDown(rig.key(49, " ")))

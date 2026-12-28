@@ -66,6 +66,12 @@ extension PanelViewModel {
         // It would be covered by these, which hold nothing that could be lost.
         showsPasteQueue = false
         showsRecentlyDeleted = false
+        var draft = draft
+        // What was filled in before somebody went to fetch the rest is still there, also when the
+        // snippet is chosen on the wheel or in the menu bar this time.
+        if let begun = templateDraft, begun.itemID == draft.itemID, begun.hasChanges {
+            draft.values.merge(begun.values.filter { draft.values[$0.key] != nil }) { $1 }
+        }
         templateDraft = draft
     }
 
@@ -109,12 +115,13 @@ extension PanelViewModel {
 
     /// Copies a picture in another format or size.
     func copyImage(_ itemID: ClipboardItemID, as conversion: ImageConversion) async {
+        let opening = openingToken, asked = await service.copyRequest()
         guard let asset = await detail(for: itemID)?.representations.first(where: { $0.kind.isImage })?.asset else { return }
         do {
             let converted = try await conversion.convert(imageAt: assetFileURL(for: asset))
-            _ = try await service.copyImageToPasteboard(converted.data, kind: converted.kind)
+            _ = try await service.copyImageToPasteboard(converted.data, kind: converted.kind, asked: asked)
             markCopied(itemID)
-            didCopy("Copied: \(conversion.displayName)")
+            didCopy("Copied: \(conversion.displayName)", askedIn: opening)
         } catch {
             report(error: error)
         }

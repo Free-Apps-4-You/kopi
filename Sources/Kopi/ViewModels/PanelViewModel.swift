@@ -785,17 +785,22 @@ final class PanelViewModel: ObservableObject {
     }
 
     /// Everything that puts something on the clipboard ends here, unless it is pasted right away.
-    func didCopy(_ message: String) {
-        guard let onCopied else { return showStatus(message) }
+    ///
+    /// - Parameter opening: When the panel was opened that the copy was asked for in. It can take so long
+    ///   that the panel is there again for something else, and stays then.
+    func didCopy(_ message: String, askedIn opening: Int? = nil) {
+        guard let onCopied, !wasOpenedAgain(since: opening) else { return showStatus(message) }
         // What was said before is settled by this, except that a deletion can still be undone.
         if statusMessage?.offersUndo != true { statusMessage = nil }
         onCopied(message)
     }
 
     /// Half of the files is not what was meant, so that is said where another card can be chosen.
-    func didCopy(_ copy: CardCopy) {
-        if copy.isComplete { didCopy(copy.message) } else { showStatus(copy.message, isError: true) }
+    func didCopy(_ copy: CardCopy, askedIn opening: Int? = nil) {
+        if copy.isComplete { didCopy(copy.message, askedIn: opening) } else { showStatus(copy.message, isError: true) }
     }
+
+    func wasOpenedAgain(since opening: Int?) -> Bool { isOpen && opening != nil && opening != openingToken }
 
     /// Marks a card as just copied, for a moment.
     func markCopied(_ itemID: ClipboardItemID) {
@@ -1155,7 +1160,7 @@ final class PanelViewModel: ObservableObject {
         guard !busyItems.contains(itemID) else { return }
         busyItems.insert(itemID)
         defer { busyItems.remove(itemID) }
-        let opening = openingToken
+        let opening = openingToken, asked = await service.copyRequest()
         do {
             guard let asset = try await store.detail(for: itemID)?.representations.first(where: { $0.kind.isImage })?.asset else {
                 throw ClipboardServiceError.nothingToWrite(itemID)
@@ -1172,9 +1177,8 @@ final class PanelViewModel: ObservableObject {
                 showStatus("No text found in this image")
                 return
             }
-            _ = try await service.copyPlainTextToPasteboard(text)
-            // This can take so long that the panel was opened again for something else, and stays then.
-            if isOpen, openingToken != opening { showStatus("Text in image copied") } else { didCopy("Text in image copied") }
+            _ = try await service.copyPlainTextToPasteboard(text, asked: asked)
+            didCopy("Text in image copied", askedIn: opening)
         } catch {
             report(error: error)
         }

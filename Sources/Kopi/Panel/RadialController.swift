@@ -381,6 +381,7 @@ final class RadialController {
         }
         Task { @MainActor [self] in
             if delay != .zero { try? await Task.sleep(for: delay) }
+            await window?.keyIsUp()
             let canRestore = generation == closing && !isOpen
             if canRestore { window?.orderOut(nil) }
             guard let copying else {

@@ -10,6 +10,15 @@ public enum ClipboardServiceError: Error, Sendable, Equatable {
     case clipboardChanged
     /// The application that made the copy marked it as confidential or temporary.
     case confidentialContent
+    /// Something else was copied after this had been asked for, and stays on the clipboard.
+    case superseded
+}
+
+/// The moment somebody asked for a copy. One that takes long, because a note or the text in a picture
+/// has to be read first, must not replace what was copied after that.
+public struct CopyRequest: Sendable, Hashable {
+    let number: Int
+    let changeCount: Int
 }
 
 /// What putting a stored card on the pasteboard came to.
@@ -69,6 +78,9 @@ public actor ClipboardService {
     /// The generation Kopi wrote itself. Set in the same step as the write, so no tick
     /// can run in between and mistake the write for a copy made elsewhere.
     private var ownCopy: OwnCopyState?
+    /// Copies asked for so far, and which of them was written last.
+    private var requestCount = 0
+    private var lastWrite = (changeCount: -1, number: 0)
     /// Frontmost application at the previous tick, kept only while apps are excluded.
     private var previousFrontmostApp: SourceAppInfo?
     /// Which apps were in front when a new generation was first noticed.
@@ -434,10 +446,11 @@ public actor ClipboardService {
     /// file that is gone is never passed over in silence.
     @discardableResult
     public func copyCard(_ itemID: ClipboardItemID) async throws -> CardCopy {
+        let asked = copyRequest()
         let content = try await writableContent(of: itemID)
-        // Something else was chosen while a large picture was being read.
+        // Another card was chosen while a large picture was being read.
         try Task.checkCancellation()
-        let state = try await write(content.request, itemID: itemID)
+        let state = try await write(content.request, itemID: itemID, asked: asked)
         return CardCopy(state: state, copiedFileCount: content.fileCount, missingFileNames: content.missing)
     }
 
@@ -449,8 +462,9 @@ public actor ClipboardService {
     public func copyCards(_ itemIDs: [ClipboardItemID], separator: String = "\n") async throws -> CardCopy {
         guard let first = itemIDs.first else { throw ClipboardServiceError.nothingToWrite(ClipboardItemID()) }
         guard itemIDs.count > 1 else { return try await copyCard(first) }
+        let asked = copyRequest()
         if let text = try await combinedText(of: itemIDs, separator: separator) {
-            return CardCopy(state: try await write(Self.plainTextRequest(text)), cardCount: itemIDs.count)
+            return CardCopy(state: try await write(Self.plainTextRequest(text), asked: asked), cardCount: itemIDs.count)
         }
         var items: [PasteboardItemSnapshot] = []
         var missing: [String] = []
@@ -466,7 +480,7 @@ public actor ClipboardService {
             }
         }
         guard !items.isEmpty else { throw ClipboardServiceError.originalMissing(first) }
-        return CardCopy(state: try await write(PasteboardWriteRequest(items: items)), copiedFileCount: fileCount,
+        return CardCopy(state: try await write(PasteboardWriteRequest(items: items), asked: asked), copiedFileCount: fileCount,
                         missingFileNames: missing, cardCount: itemIDs.count)
     }
 
@@ -491,12 +505,13 @@ public actor ClipboardService {
     /// Puts only the text of a stored card on the pasteboard, without its formatting.
     @discardableResult
     public func copyPlainTextToPasteboard(of itemID: ClipboardItemID, transform: TextTransform? = nil) async throws -> OwnCopyState {
+        let asked = copyRequest()
         guard let detail = try await store.detail(for: itemID) else {
             throw HistoryStoreError.itemNotFound(itemID)
         }
         guard let text = detail.pasteableText else { throw ClipboardServiceError.nothingToWrite(itemID) }
         let result = try transform.map { try $0.apply(to: text) } ?? text
-        return try await write(Self.plainTextRequest(result), itemID: itemID)
+        return try await write(Self.plainTextRequest(result), itemID: itemID, asked: asked)
     }
 
     /// Leaves only the text of what is on the pasteboard now, and reports whether there was any.
@@ -506,10 +521,11 @@ public actor ClipboardService {
     /// would take the mark off.
     public func removeFormatting() async throws -> Bool {
         guard !pasteboard.isConfidential else { throw ClipboardServiceError.confidentialContent }
+        let asked = copyRequest()
         let snapshot = try await readSnapshotForUser()
         let paths = CaptureProcessor.fileURLs(in: snapshot).map(\.path)
         guard let text = paths.isEmpty ? CaptureProcessor.text(in: snapshot) : paths.joined(separator: "\n") else { return false }
-        _ = try await write(Self.plainTextRequest(text))
+        _ = try await write(Self.plainTextRequest(text), asked: asked)
         return true
     }
 
@@ -519,8 +535,8 @@ public actor ClipboardService {
     /// body. The generation is recorded so the capture loop does not turn Kopi's own
     /// write into a card, while the next external copy still is captured.
     @discardableResult
-    public func copyPlainTextToPasteboard(_ text: String) async throws -> OwnCopyState {
-        try await write(Self.plainTextRequest(text))
+    public func copyPlainTextToPasteboard(_ text: String, asked: CopyRequest? = nil) async throws -> OwnCopyState {
+        try await write(Self.plainTextRequest(text), asked: asked)
     }
 
     /// How long a copied password stays on the clipboard.
@@ -555,30 +571,50 @@ public actor ClipboardService {
         guard let copied = confidentialChangeCount else { return }
         confidentialChangeCount = nil
         guard pasteboard.changeCount == copied else { return }
-        ownCopy = OwnCopyState(itemID: ClipboardItemID(), changeCount: pasteboard.clear())
+        let cleared = pasteboard.clear()
+        ownCopy = OwnCopyState(itemID: ClipboardItemID(), changeCount: cleared)
+        // Nobody asked for that, so it stands in the way of no copy.
+        lastWrite = (cleared, 0)
     }
 
     /// Copies picture data without capturing our own write as a new card.
     @discardableResult
-    public func copyImageToPasteboard(_ data: Data, kind: ClipboardRepresentationKind) async throws -> OwnCopyState {
-        try await write(PasteboardWriteRequest(flavours: [PasteboardFlavour(type: kind.pasteboardType, data: data)]))
+    public func copyImageToPasteboard(_ data: Data, kind: ClipboardRepresentationKind, asked: CopyRequest? = nil) async throws -> OwnCopyState {
+        try await write(PasteboardWriteRequest(flavours: [PasteboardFlavour(type: kind.pasteboardType, data: data)]), asked: asked)
     }
 
     /// Copies formatted external content without capturing our own write as a new card.
     @discardableResult
-    public func copyRichTextToPasteboard(_ document: RichTextDocument) async throws -> OwnCopyState {
+    public func copyRichTextToPasteboard(_ document: RichTextDocument, asked: CopyRequest? = nil) async throws -> OwnCopyState {
         try await write(PasteboardWriteRequest(flavours: [
             PasteboardFlavour(type: ClipboardRepresentationKind.plainText.pasteboardType, string: document.plainText),
             PasteboardFlavour(type: ClipboardRepresentationKind.html.pasteboardType, string: document.html()),
             PasteboardFlavour(type: ClipboardRepresentationKind.rtf.pasteboardType, data: document.rtf())
-        ]))
+        ]), asked: asked)
+    }
+
+    /// Taken when a copy is asked for that has something to do before it can be written.
+    public func copyRequest() -> CopyRequest {
+        requestCount += 1
+        return CopyRequest(number: requestCount, changeCount: pasteboard.changeCount)
+    }
+
+    /// Whether something was copied since, here or in any other application. A copy that had been asked
+    /// for earlier, and only took longer, does not count.
+    private func isOutdated(_ request: CopyRequest) -> Bool {
+        let current = pasteboard.changeCount
+        return current != request.changeCount && !(current == lastWrite.changeCount && lastWrite.number < request.number)
     }
 
     /// The one place Kopi writes to the pasteboard. The generation is remembered before
     /// anything is awaited; storing it is bookkeeping, and a copy that already reached
     /// the pasteboard is not reported as failed because of it.
-    private func write(_ request: PasteboardWriteRequest, itemID: ClipboardItemID = ClipboardItemID()) async throws -> OwnCopyState {
+    ///
+    /// - Parameter asked: When the copy was asked for, unless it is written right away.
+    private func write(_ request: PasteboardWriteRequest, itemID: ClipboardItemID = ClipboardItemID(), asked: CopyRequest? = nil) async throws -> OwnCopyState {
+        if let asked, isOutdated(asked) { throw ClipboardServiceError.superseded }
         let state = OwnCopyState(itemID: itemID, changeCount: try pasteboard.write(request))
+        lastWrite = (state.changeCount, (asked ?? copyRequest()).number)
         ownCopy = state
         try? await store.recordOwnCopy(state)
         return state
@@ -748,6 +784,7 @@ public actor ClipboardService {
             case .originalMissing: return "the original files are no longer available"
             case .clipboardChanged: return "the clipboard changed while it was being read"
             case .confidentialContent: return "the copy is marked as confidential"
+            case .superseded: return "something else was copied in the meantime"
             }
         default:
             return error.localizedDescription

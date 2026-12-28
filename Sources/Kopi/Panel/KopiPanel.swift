@@ -73,6 +73,15 @@ class KopiPanel: NSPanel {
         orderFrontRegardless()
     }
 
+    var isHoldingKey: Bool { isKeyWindow && heldKey != nil }
+
+    /// Returns once the key that closed the panel is up, for a panel that has folded away before that.
+    /// Somebody who keeps it down for longer means it, or has something lying on the keyboard.
+    func keyIsUp() async {
+        let end = ContinuousClock.now + .seconds(1)
+        while isHoldingKey, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(8)) }
+    }
+
     /// Told by whoever handles the keys, because those that mean something never get as far as this.
     func keyWentDown(_ event: NSEvent) { heldKey = event.modifierFlags.contains(.command) ? nil : event.keyCode }
 

@@ -71,7 +71,8 @@ final class PanelController: NSObject {
             }
         model.onPasteRequested = { [weak self] in self?.pasteAfterDismissal() }
         model.onCopied = { [weak self] in self?.makeWay(afterCopying: $0) }
-        model.notes.onCopied = { [weak model] in model?.didCopy($0) }
+        model.notes.onCopied = { [weak model] in model?.didCopy($0, askedIn: $1) }
+        model.notes.opening = { [weak model] in model?.openingToken ?? 0 }
         // A display was connected, unplugged or arranged anew, and macOS may have moved the panel.
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -283,18 +284,30 @@ final class PanelController: NSObject {
             panel.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.visibilityGeneration == generation else { return }
-                panel.orderOut(nil)
-                WindowTransition.clear(panel.contentView)
-                PanelDiagnostics.event("Panel ordered out; visible: \(panel.isVisible)")
-                panel.alphaValue = 1
-                self.isClosing = false
-                // What was typed while the panel folded away was not meant for the next search.
-                self.model.panelDidDisappear()
-                self.onVisibilityChange?(false)
-                self.finishDismissal()
+                guard panel.isHoldingKey else {
+                    self?.takeAway(panel, generation: generation)
+                    return
+                }
+                Task {
+                    await panel.keyIsUp()
+                    self?.takeAway(panel, generation: generation)
+                }
             }
         }
+    }
+
+    /// The end of a dismissal, unless the panel was asked for again.
+    private func takeAway(_ panel: KopiPanel, generation: UUID) {
+        guard visibilityGeneration == generation else { return }
+        panel.orderOut(nil)
+        WindowTransition.clear(panel.contentView)
+        PanelDiagnostics.event("Panel ordered out; visible: \(panel.isVisible)")
+        panel.alphaValue = 1
+        isClosing = false
+        // What was typed while the panel folded away was not meant for the next search.
+        model.panelDidDisappear()
+        onVisibilityChange?(false)
+        finishDismissal()
     }
 
     private func finishDismissal() {
@@ -368,16 +381,17 @@ final class PanelController: NSObject {
     }
 
     private func copy(_ itemID: ClipboardItemID, thenPaste: Bool) async {
+        let opening = model.openingToken
         do {
             let copy = try await service.copyCard(itemID)
             guard !Task.isCancelled else { return }
             model.selectForPaste(itemID)
-            if thenPaste, copy.isComplete {
+            if thenPaste, copy.isComplete, !model.wasOpenedAgain(since: opening) {
                 pasteAfterDismissal()
                 return
             }
             model.markCopied(itemID)
-            model.didCopy(copy)
+            model.didCopy(copy, askedIn: opening)
         } catch {
             if !Task.isCancelled { model.report(error: error) }
         }
