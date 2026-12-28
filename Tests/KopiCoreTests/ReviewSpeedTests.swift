@@ -60,7 +60,8 @@ struct ReviewSpeedTests {
 
     @Test("The beginning of a page is cut between words, behind any style sheet, and is nothing when it is all")
     func beginningOfHTML() throws {
-        let html = "<html><head><style>" + String(repeating: "p.a { color: red } ", count: 500) + "</style></head><body>" + (0..<200).map { "<p class=\"a\">Paragraph number \($0) of a page</p>" }.joined() + "</body></html>"
+        let style = String(repeating: "p.a { color: red } ", count: 500), body = (0..<200).map { "<p class=\"a\">Paragraph number \($0) of a page</p>" }.joined()
+        let html = "<html><head><style>\(style)</style></head><body>\(body)</body></html>"
         let beginning = try #require(PlainTextExtraction.beginning(ofHTML: html, length: 300))
         let text = PlainTextExtraction.plainText(fromHTML: beginning)
         #expect((300..<320).contains(text.utf8.count) && PlainTextExtraction.plainText(fromHTML: html).hasPrefix(text) && beginning.utf8.count < html.utf8.count - 8_000)

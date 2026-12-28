@@ -6,7 +6,10 @@ import KopiCore
 enum FocusPreviewSizing {
     /// Everything around the content: the padding, the close bar, the divider, the actions and
     /// the spacing between them, with a little room for rounding.
-    static let chromeHeight = KopiTheme.overlayPadding * 2 + 20 + 1 + 28 + 3 * 10 + 4
+    static let chromeHeight: CGFloat = {
+        let closeBar: CGFloat = 20, divider: CGFloat = 1, actions: CGFloat = 28, spacing: CGFloat = 30, rounding: CGFloat = 4
+        return KopiTheme.overlayPadding * 2 + closeBar + divider + actions + spacing + rounding
+    }()
 
     /// Text beyond this length always fills the largest preview, so measuring more of it
     /// only costs time.

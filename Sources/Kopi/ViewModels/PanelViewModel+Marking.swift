@@ -12,7 +12,10 @@ struct ComparisonState: Identifiable {
 
 /// Small windows on top of the cards, one at a time.
 extension PanelViewModel {
-    var hasSheet: Bool { showsRecentlyDeleted || showsPasteQueue || folderDraft != nil || templateDraft != nil || comparison != nil || qrCode != nil }
+    var hasSheet: Bool {
+        let hasForm = folderDraft != nil || templateDraft != nil, hasPage = comparison != nil || qrCode != nil
+        return showsRecentlyDeleted || showsPasteQueue || hasForm || hasPage
+    }
 
     /// Whether the one on top has fields to type into.
     var sheetTakesText: Bool { !showsPasteQueue && !showsRecentlyDeleted && (folderDraft != nil || templateDraft != nil) }

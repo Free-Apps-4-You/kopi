@@ -332,8 +332,12 @@ enum LinkCleaner {
         let query = kept.enumerated().map { ($0.offset == 0 ? "" : $0.element.separator) + $0.element.pair }.joined()
         // What follows the last value without a space, in another script, is the sentence going on.
         let last = pairs.last.map(\.pair) ?? ""
-        let sentence = fragment == address.endIndex && isTracking(last) ? last.drop(while: \.isASCII) : ""
-        return address[..<question] + (query.isEmpty ? "" : "?" + query) + address[fragment...] + sentence
+        let sentence: Substring = fragment == address.endIndex && isTracking(last) ? last.drop(while: \.isASCII) : ""
+        var result = String(address[..<question])
+        if !query.isEmpty { result += "?" + query }
+        result += address[fragment...]
+        result += sentence
+        return result
     }
 }
 

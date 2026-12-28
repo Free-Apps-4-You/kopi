@@ -1210,7 +1210,8 @@ final class PanelViewModel: ObservableObject {
     func selectNewItemMode(_ mode: NewItemDraft.Mode) {
         guard let draft = newItemDraft, !isSavingDraft, draft.mode != mode else { return }
         // Text and Markdown are written the same way, so what was typed can stay.
-        if [draft.mode, mode].allSatisfy({ $0 == .text || $0 == .markdown }), draft.attachment == nil, !draft.richText.hasFormatting {
+        let written: [NewItemDraft.Mode] = [.text, .markdown]
+        if written.contains(draft.mode), written.contains(mode), draft.attachment == nil, !draft.richText.hasFormatting {
             newItemDraft?.mode = mode
             newItemDraft?.richText = RichTextDocument(plainText: draft.text)
         }
